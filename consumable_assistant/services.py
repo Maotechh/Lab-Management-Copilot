@@ -531,57 +531,91 @@ def parse_transaction_preview(conn: sqlite3.Connection, text: str) -> dict[str, 
     else:
         operations_data = [model_result or {}]
 
+    clauses = [
+        segment.strip() for segment in CLAUSE_SPLIT_RE.split(text) if segment.strip()
+    ]
+    global_conditional = bool(re.search(r"^\s*(?:如果|假如)|(?:不是|改口)\s*$", text))
     operations = []
     for idx, op in enumerate(operations_data):
         if not isinstance(op, dict):
             op = {}
-        action = normalize_action(
-            op.get("action") if "action" in op else infer_action(text)
-        )
-        intent_review = requires_intent_review(text)
-        if intent_review:
-            action = "needs_review"
         raw_item_query = (
             clean_cell(op.get("item_query")) or clean_cell(op.get("item_name")) or text
         )
+        if len(operations_data) == 1:
+            clause_text = text
+        elif len(clauses) == len(operations_data):
+            clause_text = clauses[idx]
+        else:
+            needle = normalize_text(raw_item_query)
+            matched = [c for c in clauses if needle and needle in normalize_text(c)]
+            if len(matched) != 1:
+                tokens = [
+                    tok
+                    for tok in re.findall(r"[a-z0-9.]+|[\u4e00-\u9fff]+", needle)
+                    if tok
+                ]
+                if tokens:
+                    matched = [
+                        c
+                        for c in clauses
+                        if all(tok in normalize_text(c) for tok in tokens)
+                    ]
+            clause_text = matched[0] if len(matched) == 1 else ""
+        action = normalize_action(
+            op.get("action") if "action" in op else infer_action(clause_text or text)
+        )
+        review_scope = text if (global_conditional or not clause_text) else clause_text
+        if requires_intent_review(review_scope):
+            action = "needs_review"
         item_query = clean_item_query(raw_item_query, None)
         quantity_value = parse_number_value(op.get("quantity")) if op else None
         threshold_value = parse_number_value(op.get("threshold")) if op else None
 
         local_quantity_match = (
-            extract_quantity(text) if not op else QuantityMatch(None, None, None)
+            extract_quantity(clause_text or text)
+            if not op
+            else QuantityMatch(None, None, None)
         )
         if quantity_value is None and not op:
             quantity_value = local_quantity_match.value
             if not item_query:
-                item_query = clean_item_query(text, local_quantity_match.span)
+                item_query = clean_item_query(
+                    clause_text or text, local_quantity_match.span
+                )
 
         unit_value = normalize_unit(op.get("unit")) if op else None
         if not unit_value and not op:
             unit_value = local_quantity_match.unit
 
         candidates = transaction_candidates(conn, item_query or text, limit=8)
-        if len(operations_data) == 1:
-            specifications = set(
-                re.findall(r"\d+(?:\.\d+)?(?:ml|mm|cm|kg|g|l)", normalize_text(text))
+        spec_source = (
+            text
+            if len(operations_data) == 1
+            else f"{clause_text} {raw_item_query} {clean_cell(op.get('item_name')) or ''}"
+        )
+        specifications = set(
+            re.findall(
+                r"\d+(?:\.\d+)?(?:ml|mm|cm|kg|g|l)", normalize_text(spec_source)
             )
-            if specifications:
-                candidates = [
-                    item
-                    for item in candidates
-                    if specifications.issubset(
-                        set(
-                            re.findall(
-                                r"\d+(?:\.\d+)?(?:ml|mm|cm|kg|g|l)",
-                                normalize_text(
-                                    str(item["item_name"])
-                                    + " "
-                                    + str(item.get("spec") or "")
-                                ),
-                            )
+        )
+        if specifications:
+            candidates = [
+                item
+                for item in candidates
+                if specifications.issubset(
+                    set(
+                        re.findall(
+                            r"\d+(?:\.\d+)?(?:ml|mm|cm|kg|g|l)",
+                            normalize_text(
+                                str(item["item_name"])
+                                + " "
+                                + str(item.get("spec") or "")
+                            ),
                         )
                     )
-                ]
+                )
+            ]
         quantity_mode = None
         op_text = " ".join(
             clean_cell(part) or ""
@@ -589,7 +623,7 @@ def parse_transaction_preview(conn: sqlite3.Connection, text: str) -> dict[str, 
                 op.get("item_query"),
                 op.get("item_name"),
                 op.get("note"),
-                text,
+                clause_text or (text if len(operations_data) == 1 else ""),
             ]
         )
         if (
@@ -611,12 +645,25 @@ def parse_transaction_preview(conn: sqlite3.Connection, text: str) -> dict[str, 
         if action == "threshold" and threshold_value is not None:
             quantity_value = threshold_value
 
+        action_label = ACTION_LABELS.get(action, action)
+        qty_display = (
+            f"{int(quantity_value) if quantity_value == int(quantity_value) else quantity_value}{unit_value or ''}"
+            if quantity_value is not None
+            else ""
+        )
+        display_raw = (
+            text
+            if len(operations_data) == 1
+            else (
+                clause_text
+                or f"{action_label}：{item_query or raw_item_query}"
+                + (f" × {qty_display}" if qty_display else "")
+            )
+        )
         operations.append(
             {
                 "id": f"op-{idx}",
-                "raw_text": text
-                if len(operations_data) == 1
-                else f"解析部分: {op.get('item_query', '')} {op.get('action', '')} {op.get('quantity', '')}",
+                "raw_text": display_raw,
                 "action": action,
                 "action_label": ACTION_LABELS.get(action, action),
                 "quantity": quantity_value,

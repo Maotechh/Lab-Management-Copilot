@@ -3520,3 +3520,162 @@ def test_notifications_has_no_periodic_health_check_and_429_does_not_retry(monke
     with pytest.raises(genai.AIUnavailable):
         genai.parse_inventory_message("100mL烧杯入库1个")
     assert len(calls) == 1
+
+
+def test_multiclause_transaction_preview_isolates_future_intent_and_specs(db, monkeypatch):
+    from consumable_assistant import services
+
+    beaker_100 = make_item(db, name="玻璃烧杯", spec="100mL", quantity=20)
+    beaker_250 = make_item(db, name="玻璃烧杯", spec="250mL", quantity=15)
+    cylinder_50 = make_item(db, name="量筒", spec="50mL", quantity=10)
+    monkeypatch.setattr(services, "model_is_enabled", lambda: True)
+    monkeypatch.setattr(
+        services,
+        "parse_inventory_message",
+        lambda _text: {
+            "provider": "TokenRouter",
+            "model": "deepseek-flash",
+            "operations": [
+                {"action": "inbound", "item_query": "玻璃烧杯 100mL", "quantity": 10, "unit": "个"},
+                {"action": "consume", "item_query": "玻璃烧杯 250mL", "quantity": 1, "unit": "个"},
+                {"action": "borrow", "item_query": "量筒 50mL", "quantity": 2, "unit": "个"},
+            ],
+        },
+    )
+    preview = services.parse_transaction_preview(
+        db, "计划下周采购10个100mL玻璃烧杯；今天实验课碎了1个250mL玻璃烧杯，另外借出2个50mL量筒"
+    )
+    ops = preview["operations"]
+    assert [op["action"] for op in ops] == ["needs_review", "consume", "borrow"]
+    assert [c["id"] for c in ops[0]["candidates"]] == [beaker_100]
+    assert [c["id"] for c in ops[1]["candidates"]] == [beaker_250]
+    assert [c["id"] for c in ops[2]["candidates"]] == [cylinder_50]
+    for op in ops:
+        assert "consume" not in op["raw_text"]
+        assert "borrow" not in op["raw_text"]
+
+
+def test_workflow_query_supports_chinese_loan_status_and_total_counts(db):
+    from consumable_assistant import chat
+    from consumable_assistant.server import history_rows
+
+    item_low = make_item(db, name="容量瓶", spec="100mL", quantity=2)
+    db.execute("UPDATE inventory_items SET threshold=5 WHERE id=?", (item_low,))
+    item_loan = make_item(db, name="移液管", spec="10mL", quantity=20)
+    loan = operation(
+        db,
+        item_loan,
+        "borrow",
+        3,
+        borrower="张老师",
+        purpose="分析化学实验",
+        destination="205",
+        due_at="2027-01-15T10:00:00+08:00",
+    )
+    item_returned = make_item(db, name="锥形瓶", spec="250mL", quantity=20)
+    closed = operation(
+        db,
+        item_returned,
+        "borrow",
+        2,
+        borrower="李老师",
+        purpose="无机化学实验",
+        destination="201",
+        due_at="2027-01-15T10:00:00+08:00",
+    )
+    operation(
+        db,
+        item_returned,
+        "return",
+        2,
+        loan_id=closed["loan_id"],
+        return_state="ready",
+    )
+    alerts = chat._run_read_tool(db, "conv", "workflow_query", {"kind": "alerts", "query": "低库存"}, [], history_rows)
+    assert alerts["total_count"] >= 1
+    assert any(row["id"] == item_low for row in alerts["rows"])
+
+    open_loans = chat._run_read_tool(db, "conv", "workflow_query", {"kind": "loans", "query": "未归还"}, [], history_rows)
+    assert open_loans["total_count"] == 1
+    assert open_loans["open_count"] == 2 - 1
+    assert open_loans["rows"][0]["id"] == loan["loan_id"]
+    assert open_loans["rows"][0]["status_label"] == "未归还"
+
+    closed_loans = chat._run_read_tool(db, "conv", "workflow_query", {"kind": "loans", "query": "已归还"}, [], history_rows)
+    assert closed_loans["total_count"] == 1
+    assert closed_loans["rows"][0]["id"] == closed["loan_id"]
+
+
+def test_natural_cancel_and_confirm_phrases_update_task_without_breaking_workflows(db):
+    from consumable_assistant import chat, chat_runtime
+    from consumable_assistant.server import dispatch, history_rows
+
+    assert chat._is_cancel("取消这次入库")
+    assert chat._is_cancel("算了，先不入库了")
+    assert chat._is_cancel("暂不执行")
+    assert not chat._edits_plan("暂不执行")
+    assert not chat._is_cancel("取消实验预留")
+    assert not chat._is_cancel("取消采购余量")
+
+    assert chat._is_confirm("确认入库")
+    assert chat._is_confirm("核对无误，确认执行")
+    assert not chat._is_confirm("确认，但数量改成3个")
+    assert not chat._is_confirm("确认采购10个烧杯")
+
+    item, conversation, _, running, plan = queued_preview(db)
+    chat_runtime.finish(db, running, plan)
+    cancelled = chat.process_message(
+        db,
+        conversation,
+        chat.ChatMessageRequest(
+            message_id=uuid.uuid4().hex,
+            text="算了，先不消耗了",
+            task_id=plan["task_id"],
+            plan_hash=plan["plan_hash"],
+        ),
+        "教师",
+        "desktop",
+        dispatch,
+        history_rows,
+    )
+    assert cancelled["status"] == "cancelled"
+    assert db.execute("SELECT status FROM chat_tasks WHERE id=?", (plan["task_id"],)).fetchone()[0] == "cancelled"
+    assert stock.view(db, item)["ready"] == "100"
+
+
+def test_synonym_clarification_dedup_and_preview_delta_tags():
+    from consumable_assistant import chat_runtime
+
+    deduped = chat_runtime.reply_guidance(
+        '{"reply": "全校库存中未找到该物品。若需新建入库，请补充存放的房间、柜位，以及本次是入库还是借用。", '
+        '"missing_fields": ["lab", "location_code", "action"]}'
+    )
+    assert "请补充以下资料" not in deduped
+
+    preview_text = chat_runtime._preview_reply(
+        {
+            "changes": [
+                {
+                    "item_name": "烧杯",
+                    "spec": "100mL",
+                    "lab": "209",
+                    "location_code": "B2",
+                    "unit": "个",
+                    "before": {"owned_quantity": "16", "borrowed_quantity": "0", "reserved_quantity": "0", "available_quantity": "16"},
+                    "after": {"owned_quantity": "0", "borrowed_quantity": "0", "reserved_quantity": "0", "available_quantity": "0"},
+                },
+                {
+                    "item_name": "烧杯",
+                    "spec": "100mL",
+                    "lab": "215",
+                    "location_code": "C1",
+                    "unit": "个",
+                    "before": {"owned_quantity": "20", "borrowed_quantity": "0", "reserved_quantity": "0", "available_quantity": "20"},
+                    "after": {"owned_quantity": "20", "borrowed_quantity": "14", "reserved_quantity": "0", "available_quantity": "6"},
+                },
+            ]
+        }
+    )
+    assert "消耗扣减 16个" in preview_text
+    assert "借出 14个，总库存不变" in preview_text
+

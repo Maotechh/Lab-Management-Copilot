@@ -425,6 +425,56 @@ def _sanitize_model_reply(raw: str, tools: list[dict] | None = None) -> str:
     return text.strip()
 
 
+_FIELD_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "item_name": ("耗材名称", "物品名称", "什么耗材", "哪种耗材"),
+    "spec": ("规格", "容量", "型号", "浓度"),
+    "unit": ("单位",),
+    "quantity": ("数量", "多少", "几个", "几瓶", "几支", "几套"),
+    "lab": ("实验室", "房间", "哪个室", "哪间"),
+    "location_code": ("具体位置", "柜位", "柜子", "存放位置", "货架", "位置编码"),
+    "action": ("操作方式", "消耗", "借用", "入库", "什么操作", "哪种操作"),
+    "borrower": ("借用人", "谁借", "借用教师", "借用学生"),
+    "purpose": ("用途", "用于什么", "哪门课", "实验用途"),
+    "destination": ("存放地点", "目标位置", "使用地点", "拿到哪", "借到哪", "去向"),
+    "due_at": ("归还时间", "什么时候还", "归还日期", "预计归还"),
+    "return_state": ("归还状态", "完好", "待清洗", "破损"),
+}
+
+
+def _field_already_asked(field: str, text: str) -> bool:
+    label = CLARIFICATION_FIELDS.get(field, "")
+    if label and label in text:
+        return True
+    return any(syn in text for syn in _FIELD_SYNONYMS.get(field, ()))
+
+
+def _change_delta_tag(before_state: dict | None, after_state: dict | None, unit: str) -> str:
+    from . import ledger as stock
+
+    if before_state is None and after_state is not None:
+        return f"（新建入库 +{after_state.get('available_quantity', '0')}{unit}）"
+    if after_state is None:
+        return "（停用归档）"
+    if not before_state or not after_state:
+        return ""
+    borrowed_delta = stock.number(after_state.get("borrowed_quantity", 0)) - stock.number(before_state.get("borrowed_quantity", 0))
+    owned_delta = stock.number(after_state.get("owned_quantity", 0)) - stock.number(before_state.get("owned_quantity", 0))
+    reserved_delta = stock.number(after_state.get("reserved_quantity", 0)) - stock.number(before_state.get("reserved_quantity", 0))
+    if borrowed_delta > 0 and owned_delta == 0:
+        return f"（借出 {stock.text(borrowed_delta)}{unit}，总库存不变）"
+    if borrowed_delta < 0 and owned_delta == 0:
+        return f"（归还 {stock.text(-borrowed_delta)}{unit}）"
+    if owned_delta < 0:
+        return f"（消耗扣减 {stock.text(-owned_delta)}{unit}）"
+    if owned_delta > 0:
+        return f"（入库增加 {stock.text(owned_delta)}{unit}）"
+    if reserved_delta > 0:
+        return f"（实验预留 {stock.text(reserved_delta)}{unit}）"
+    if reserved_delta < 0:
+        return f"（释放预留 {stock.text(-reserved_delta)}{unit}）"
+    return ""
+
+
 def _preview_reply(preview: dict, model_text: str = "") -> str:
     changes = preview.get("changes") or []
     lines = []
@@ -434,10 +484,13 @@ def _preview_reply(preview: dict, model_text: str = "") -> str:
             title += f"（{item['spec']}）"
         place = " · ".join(part for part in (item.get("lab"), item.get("location_code")) if part)
         unit = item.get("unit") or ""
-        before = (item.get("before") or {}).get("available_quantity", "新增")
-        after = (item.get("after") or {}).get("available_quantity", "停用")
+        before_state = item.get("before")
+        after_state = item.get("after")
+        before = (before_state or {}).get("available_quantity", "新增")
+        after = (after_state or {}).get("available_quantity", "停用")
         prefix = f"[{place}] " if place else ""
-        lines.append(f"- {prefix}**{title}**：可用数量 `{before}` → `{after}` {unit}".rstrip())
+        tag = _change_delta_tag(before_state, after_state, unit)
+        lines.append(f"- {prefix}**{title}**：可用数量 `{before}` → `{after}` {unit}{tag}".rstrip())
     if len(changes) > 8:
         lines.append(f"- 其余 {len(changes) - 8} 项变更详见预览卡片")
     if lines:
@@ -465,14 +518,14 @@ def reply_guidance(model_text: str, tools: list[dict] | None = None) -> str:
         if explanations:
             base = clean_reply if clean_reply else "\n\n".join(explanations)
             if fields:
-                missing_labels = [CLARIFICATION_FIELDS[f] for f in fields if CLARIFICATION_FIELDS[f] not in base]
+                missing_labels = [CLARIFICATION_FIELDS[f] for f in fields if not _field_already_asked(f, base)]
                 if missing_labels:
                     base += "\n\n请补充：" + "、".join(missing_labels) + "。"
             return base
         if fields:
             labels = [CLARIFICATION_FIELDS[field] for field in fields]
             if clean_reply:
-                missing_labels = [label for label in labels if label not in clean_reply]
+                missing_labels = [CLARIFICATION_FIELDS[f] for f in fields if not _field_already_asked(f, clean_reply)]
                 if missing_labels:
                     return clean_reply + "\n\n请补充以下资料：" + "、".join(missing_labels) + "。"
                 return clean_reply

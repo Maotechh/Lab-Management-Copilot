@@ -356,7 +356,9 @@ def _run_read_tool(
                 ).fetchone()
                 if alert:
                     item.update(dict(alert))
-            return {"type": "alerts", "rows": data[:limit]}
+            if needle and needle not in {"预警", "低库存", "库存预警", "缺货", "不足", "告警", "alerts", "low_stock"}:
+                data = [item for item in data if needle in json_text(item).casefold()]
+            return {"type": "alerts", "total_count": len(data), "rows": data[:limit]}
         if kind == "upload_batch":
             batch = next((row for row in uploads.batches(conn) if row["id"] == args.get("batch_id")), None)
             if not batch:
@@ -371,7 +373,11 @@ def _run_read_tool(
             raise ValueError("请选择借还、实验安排、采购、模板、清点或预警记录")
         table, item_field = tables[kind]
         rows = [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY id DESC LIMIT 1000")]
-        output = []
+        matched = []
+        open_loans = 0
+        loan_open_terms = {"未归还", "未还", "待归还", "借出中", "在借", "open", "unreturned"}
+        loan_closed_terms = {"已归还", "已还", "returned"}
+        loan_overdue_terms = {"逾期", "超期", "已逾期", "overdue"}
         for row in rows:
             if kind in ("templates", "schedules", "preparations") and row.get("lines"):
                 row["lines"] = json.loads(row["lines"])
@@ -379,19 +385,36 @@ def _run_read_tool(
                 item = stock.view(conn, int(row[item_field]))
                 row["item"] = item
                 if table == "loans":
+                    is_open = stock.number(row["outstanding"]) > 0
+                    row["is_open"] = is_open
                     row["overdue"] = (
-                        stock.number(row["outstanding"]) > 0
+                        is_open
                         and stock.moment(row["due_at"]) < datetime.now(UTC).isoformat()
                     )
-            searchable = json_text(row).casefold()
-            if needle and needle not in searchable:
-                continue
+                    row["status_label"] = (
+                        "已逾期未归还" if row["overdue"] else ("未归还" if is_open else "已归还")
+                    )
+                    if is_open:
+                        open_loans += 1
             if kind == "loans" and args.get("overdue_only") and not row.get("overdue"):
                 continue
-            output.append(row)
-            if len(output) >= limit:
-                break
-        return {"type": kind, "rows": output}
+            if needle:
+                if kind == "loans" and needle in loan_open_terms:
+                    if not row.get("is_open"):
+                        continue
+                elif kind == "loans" and needle in loan_closed_terms:
+                    if row.get("is_open"):
+                        continue
+                elif kind == "loans" and needle in loan_overdue_terms:
+                    if not row.get("overdue"):
+                        continue
+                elif needle not in json_text(row).casefold():
+                    continue
+            matched.append(row)
+        payload_out = {"type": kind, "total_count": len(matched), "rows": matched[:limit]}
+        if kind == "loans":
+            payload_out["open_count"] = open_loans
+        return payload_out
     if name == "history_search":
         query = {
             key: args.get(key)
@@ -1442,16 +1465,28 @@ def _cached_tool_result(conn, message_id: int, name: str, arguments: dict) -> di
 
 
 def _is_confirm(text: str) -> bool:
-    phrase = re.sub(r"[，,。！!？?\s]+", "", text)
-    return phrase in {
+    if re.search(r"[？?]|吗|呢|\d", text):
+        return False
+    phrase = re.sub(r"[，,。！!；;：:\s]+", "", text)
+    if phrase in {
         "确认", "确认执行", "执行", "确认按这个来", "按这个来",
         "这个没问题可以执行", "确认可以执行", "可以执行", "同意执行",
         "确认无误", "确认无误执行", "没问题执行", "没问题确认执行",
         "好的确认", "好的确认执行", "好确认执行", "确定执行", "确认提交",
-    }
+    }:
+        return True
+    return bool(re.fullmatch(
+        r"(?:好的?|行|嗯|可以|没问题|没有问题|核对无误|确认无误)?"
+        r"(?:请|现在|直接|立即)?(?:确认|确定|同意)"
+        r"(?:执行|提交|办理|登记|入库|出库|消耗|借用|借出|归还|预留|采购|转移|清点|修改|变更|"
+        r"本次操作|这次操作|该操作|当前计划|这项计划|这个计划|本次计划|这次计划)?",
+        phrase,
+    ))
 
 
 def _edits_plan(text: str) -> bool:
+    if _is_cancel(text):
+        return False
     return bool(re.match(
         r"^\s*(?:请\s*)?(?:改成|改为|更正|重做|重新预览|暂不执行|先别执行|先不要执行|"
         r"(?:不对|等一下|确认)[，,。 ]*(?:但|还是|请|先)?(?:改成|改为|调整|暂不执行)|"
@@ -1463,11 +1498,21 @@ def _edits_plan(text: str) -> bool:
 
 
 def _is_cancel(text: str) -> bool:
-    phrase = re.sub(r"[，,。！!？?\s]+", "", text).casefold()
-    return phrase in {
+    if re.search(r"[？?]|吗|呢|\d", text):
+        return False
+    phrase = re.sub(r"[，,。！!；;：:\s]+", "", text).casefold()
+    if phrase in {
         "取消", "取消计划", "不要了", "算了", "不执行了", "先取消",
         "取消执行", "取消预览", "取消当前计划", "取消这项计划", "取消这项待确认计划",
-    }
+        "暂不执行", "先不执行", "先不执行了", "先别执行", "先不要执行", "放弃执行",
+    }:
+        return True
+    return bool(re.fullmatch(
+        r"(?:算了|那算了|还是算了|好吧算了)?"
+        r"(?:(?:先|暂时|暂)?(?:取消|放弃)(?:这次|本次|当前|这项|这个)?(?:待确认)?(?:计划|预览|执行|操作|登记|入库|出库|消耗|借用|借出|归还)了?|"
+        r"(?:先|暂时|暂)?(?:不|不用|不要)(?:执行|办理|登记|入库|出库|消耗|借用|借出|归还)了?)",
+        phrase,
+    ))
 
 
 def _context_hash(conn, kind: str, payload: dict) -> str:
