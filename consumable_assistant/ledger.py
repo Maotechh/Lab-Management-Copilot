@@ -104,16 +104,13 @@ def initialize_balances(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def reserved(
-    conn: sqlite3.Connection,
-    item_id: int,
+def _reserved_from_rows(
+    rows: Any,
     start: str | None = None,
     end: str | None = None,
-    exclude: int = 0,
 ) -> Decimal:
-    query = """SELECT r.quantity,r.action,s.starts_at,s.ends_at FROM reservations r JOIN schedules s ON s.id=r.schedule_id
-               WHERE r.item_id=? AND s.status='reserved' AND s.id!=?"""
-    rows = conn.execute(query, (item_id, exclude)).fetchall()
+    if not rows:
+        return Decimal(0)
     if start is None:
         # Without a selected time, keep all promised stock unavailable for ad-hoc use.
         return sum((number(row["quantity"]) for row in rows), Decimal(0))
@@ -135,6 +132,36 @@ def reserved(
     return peak + consumed
 
 
+def reserved(
+    conn: sqlite3.Connection,
+    item_id: int,
+    start: str | None = None,
+    end: str | None = None,
+    exclude: int = 0,
+) -> Decimal:
+    query = """SELECT r.quantity,r.action,s.starts_at,s.ends_at FROM reservations r JOIN schedules s ON s.id=r.schedule_id
+               WHERE r.item_id=? AND s.status='reserved' AND s.id!=?"""
+    rows = conn.execute(query, (item_id, exclude)).fetchall()
+    return _reserved_from_rows(rows, start, end)
+
+
+def _build_view_dict(item: dict, borrowed: Decimal, held: Decimal) -> dict:
+    ready = number(item["ready"])
+    return {
+        **item,
+        "quantity": float(ready),
+        "quantity_text": text(ready),
+        "ready_quantity": text(ready),
+        "borrowed_quantity": text(borrowed),
+        "reserved_quantity": text(held),
+        "available_quantity": text(max(ready - held, 0)),
+        "owned_quantity": text(
+            sum((number(item[state]) for state in STATES), borrowed)
+        ),
+        "unit_conversions": json.loads(item["conversions"]),
+    }
+
+
 def view(
     conn: sqlite3.Connection,
     item_id: int,
@@ -152,20 +179,70 @@ def view(
         Decimal(0),
     )
     held = reserved(conn, item_id, start, end)
-    ready = number(item["ready"])
-    return {
-        **item,
-        "quantity": float(ready),
-        "quantity_text": text(ready),
-        "ready_quantity": text(ready),
-        "borrowed_quantity": text(borrowed),
-        "reserved_quantity": text(held),
-        "available_quantity": text(max(ready - held, 0)),
-        "owned_quantity": text(
-            sum((number(item[state]) for state in STATES), borrowed)
-        ),
-        "unit_conversions": json.loads(item["conversions"]),
+    return _build_view_dict(item, borrowed, held)
+
+
+def views(
+    conn: sqlite3.Connection,
+    items_or_ids: Any = None,
+    start: str | None = None,
+    end: str | None = None,
+) -> dict[int, dict]:
+    if items_or_ids is None:
+        items_map = {
+            int(row["id"]): dict(row)
+            for row in conn.execute("SELECT * FROM inventory_items").fetchall()
+        }
+    else:
+        seq = list(items_or_ids)
+        if not seq:
+            return {}
+        if isinstance(seq[0], dict):
+            items_map = {int(row["id"]): dict(row) for row in seq}
+        else:
+            ids = [int(item_id) for item_id in seq]
+            if len(ids) <= 900:
+                placeholders = ",".join("?" for _ in ids)
+                items_map = {
+                    int(row["id"]): dict(row)
+                    for row in conn.execute(
+                        f"SELECT * FROM inventory_items WHERE id IN ({placeholders})",
+                        ids,
+                    ).fetchall()
+                }
+            else:
+                wanted = set(ids)
+                items_map = {
+                    int(row["id"]): dict(row)
+                    for row in conn.execute("SELECT * FROM inventory_items").fetchall()
+                    if int(row["id"]) in wanted
+                }
+    if not items_map:
+        return {}
+    balances_map = {
+        int(row["item_id"]): dict(row)
+        for row in conn.execute("SELECT * FROM stock_balances").fetchall()
     }
+    loans_by_item: dict[int, Decimal] = {}
+    for row in conn.execute("SELECT item_id, outstanding FROM loans").fetchall():
+        item_id = int(row["item_id"])
+        loans_by_item[item_id] = loans_by_item.get(item_id, Decimal(0)) + number(row["outstanding"])
+    res_by_item: dict[int, list[sqlite3.Row]] = {}
+    for row in conn.execute(
+        "SELECT r.item_id,r.quantity,r.action,s.starts_at,s.ends_at FROM reservations r JOIN schedules s ON s.id=r.schedule_id WHERE s.status='reserved'"
+    ).fetchall():
+        res_by_item.setdefault(int(row["item_id"]), []).append(row)
+    result: dict[int, dict] = {}
+    for item_id, item_row in items_map.items():
+        balance_row = balances_map.get(item_id)
+        if balance_row is None:
+            merged = ensure_balance(conn, item_id)
+        else:
+            merged = {**item_row, **balance_row}
+        borrowed = loans_by_item.get(item_id, Decimal(0))
+        held = _reserved_from_rows(res_by_item.get(item_id, ()), start, end)
+        result[item_id] = _build_view_dict(merged, borrowed, held)
+    return result
 
 
 def convert(item: dict, quantity: Any, unit: str | None) -> Decimal:

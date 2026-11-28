@@ -76,13 +76,16 @@ def status() -> dict[str, Any]:
     if not result["configured"]:
         result["status"] = "unconfigured"
     try:
+        configured_names = {entry["name"] for entry in provider_entries()}
         with connect() as conn:
-            result["providers"] = [
+            all_checks = [
                 dict(row)
                 for row in conn.execute(
                     "SELECT provider,model,status,checked_at,elapsed_ms,error_type FROM ai_provider_checks ORDER BY checked_at DESC"
                 )
             ]
+        active_checks = [item for item in all_checks if item["provider"] in configured_names] if configured_names else all_checks
+        result["providers"] = active_checks or all_checks
         available = [item for item in result["providers"] if item["status"] == "available"]
         if available:
             result["provider"] = available[0]["provider"]
@@ -91,10 +94,33 @@ def status() -> dict[str, Any]:
     return result
 
 
-def check_health() -> dict[str, Any]:
+def _describe_provider_error(error_type: str | None) -> str:
+    if not error_type:
+        return "模型请求未成功"
+    if error_type in {"ConnectTimeout", "ReadTimeout", "PoolTimeout", "WriteTimeout", "TimeoutException"}:
+        return "连接或等待模型响应超时"
+    if error_type in {"ConnectError", "NetworkError"}:
+        return "无法连接到模型网关"
+    if error_type in {"RemoteProtocolError", "ReadError"}:
+        return "模型响应连接中途断开"
+    if error_type.startswith("HTTP_401") or error_type.startswith("HTTP_403"):
+        return f"模型接口鉴权未通过（{error_type.replace('_', ' ')}）"
+    if error_type.startswith("HTTP_429"):
+        return "模型接口请求过于频繁或额度受限（HTTP 429）"
+    if error_type.startswith("HTTP_5"):
+        return f"模型网关服务异常（{error_type.replace('_', ' ')}）"
+    if error_type.startswith("HTTP_"):
+        return f"模型网关返回异常（{error_type.replace('_', ' ')}）"
+    if error_type == "AIUnavailable":
+        return "模型返回内容未通过格式检查"
+    return f"模型连接异常（{error_type}）"
+
+
+def check_health(force: bool = False) -> dict[str, Any]:
     global LAST_HEALTH_CHECK
     with HEALTH_LOCK:
-        if time.monotonic() - LAST_HEALTH_CHECK < 60:
+        cooldown = 2.0 if force else 60.0
+        if LAST_HEALTH_CHECK and time.monotonic() - LAST_HEALTH_CHECK < cooldown:
             return status()
         result = _check_health()
         LAST_HEALTH_CHECK = time.monotonic()
@@ -121,10 +147,16 @@ def _check_health() -> dict[str, Any]:
                 max_output_tokens=GENAI_MAX_OUTPUT_TOKENS,
             )
             if not parsed:
-                raise AIUnavailable("模型没有返回可用操作")
-            record_health("available", str(parsed.get("_provider") or parsed.get("_model")))
-        except (AIUnavailable, httpx.HTTPError, ValueError):
-            record_health("unavailable", "校内模型请求未成功，正在等待下次检查")
+                current = status()
+                latest_err = current["providers"][0].get("error_type") if current.get("providers") else None
+                record_health("unavailable", _describe_provider_error(latest_err))
+            else:
+                provider_label = str(parsed.get("_provider") or parsed.get("_model") or GENAI_MODEL)
+                model_label = str(parsed.get("_model") or GENAI_MODEL)
+                detail = f"{provider_label} ({model_label})" if provider_label != model_label else provider_label
+                record_health("available", detail)
+        except (AIUnavailable, httpx.HTTPError, ValueError) as exc:
+            record_health("unavailable", _describe_provider_error(type(exc).__name__))
     return status()
 
 
@@ -258,8 +290,13 @@ def request_json(
                 record_health("available", str(provider["name"]))
                 return parsed
             except (httpx.HTTPError, ValueError, AIUnavailable) as exc:
-                errors.append(type(exc).__name__)
-                record_provider_check(provider, "unavailable", started, type(exc).__name__)
+                err_tag = (
+                    f"HTTP_{exc.response.status_code}"
+                    if isinstance(exc, httpx.HTTPStatusError)
+                    else type(exc).__name__
+                )
+                errors.append(err_tag)
+                record_provider_check(provider, "unavailable", started, err_tag)
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403, 429):
                     LOGGER.warning("Model rejected credentials or rate-limited (%s) for %s", exc.response.status_code, provider["name"])
                     if provider in attempted:
@@ -269,7 +306,7 @@ def request_json(
         if calls >= MAX_PROVIDER_CALLS or time.monotonic() >= deadline:
             break
     LOGGER.warning("All configured school model providers failed: %s", ",".join(errors[-8:]))
-    record_health("unavailable", "模型请求未成功")
+    record_health("unavailable", _describe_provider_error(errors[-1] if errors else None))
     return None
 
 

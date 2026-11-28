@@ -78,7 +78,7 @@ def process_queued_run(run: dict) -> None:
         except Exception:
             conn.rollback()
             logging.exception("DSH run failed: %s", run["id"])
-            chat_runtime.finish(conn, run, {"status": "failed", "reply": "本次运行发生错误，消息已保存。请查看任务后发送继续说明。"})
+            chat_runtime.finish(conn, run, {"status": "failed", "reply": "本次运行发生异常中断，您的消息已保存，可直接点击下方「重新发送」重试。", "error_detail": "服务内部处理异常"})
 
 
 async def chat_worker(stopping: asyncio.Event) -> None:
@@ -259,6 +259,17 @@ async def cancel_chat_run(run_id: str):
         except dsh_client.DSHUnavailable:
             result["notice"] = "取消请求已保存，后续工具调用已禁止。"
     return result
+
+
+@app.post("/api/chat/runs/{run_id}/retry")
+def retry_chat_run(run_id: str, request: Request):
+    with connect() as conn:
+        return chat_runtime.retry_run(
+            conn,
+            run_id,
+            actor_name(request),
+            request.headers.get("x-device-id", ""),
+        )
 
 
 @app.get("/api/chat/conversations/{conversation_id}/events")
@@ -501,11 +512,28 @@ def search(q: str = "", category: str | None = None, lab: str | None = None,
         end = stock.moment(ends_at) if ends_at else None
         if bool(start) != bool(end) or start and start >= end:
             raise ValueError("请填写有效的开始和结束时间")
-        all_rows = search_items(conn, q, category, lab, low_stock, 1_000_000, start, end, location_code=location_code)
+        from .services import attach_latest_transactions
+
+        all_rows = search_items(
+            conn, q, category, lab, low_stock, 1_000_000, start, end,
+            location_code=location_code, include_details=False,
+        )
         if missing_threshold:
             all_rows = [row for row in all_rows if stock.number(row['threshold']) <= 0]
         offset, limit = max(offset, 0), min(max(limit, 1), 2000)
         rows = all_rows[offset:offset + limit]
+        if rows:
+            counted = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT DISTINCT c.item_id FROM stock_counts c JOIN stock_events e ON e.id=c.event_id WHERE e.action='count' AND e.reversed_by IS NULL"
+                )
+            }
+            for row in rows:
+                row["count_status"] = (
+                    "待核对" if row["review_reason"] else "已实盘" if row["id"] in counted else "未实盘"
+                )
+            attach_latest_transactions(conn, rows)
         units = {}
         for row in all_rows:
             unit = row.get("unit") or ""
@@ -530,12 +558,13 @@ def item(item_id: int, starts_at: str | None = None, ends_at: str | None = None)
 def alerts():
     with connect() as conn:
         rows = list_alerts(conn)
+        states_map = {
+            int(row["item_id"]): dict(row)
+            for row in conn.execute("SELECT * FROM alert_states").fetchall()
+        }
         for row in rows:
-            state = conn.execute(
-                "SELECT * FROM alert_states WHERE item_id=?", (row["id"],)
-            ).fetchone()
-            row["alert_state"] = dict(state) if state else None
-        unset = search_items(conn, limit=2000)
+            row["alert_state"] = states_map.get(int(row["id"]))
+        unset = search_items(conn, limit=2000, include_details=False)
         return {
             "rows": rows,
             "row_count": len(rows),
@@ -547,12 +576,12 @@ def alerts():
 def locations():
     with connect() as conn:
         rows = list_locations(conn)
+        details_map = {
+            (row["lab"] or "", row["location_code"] or ""): dict(row)
+            for row in conn.execute("SELECT * FROM location_details").fetchall()
+        }
         for row in rows:
-            details = conn.execute(
-                "SELECT * FROM location_details WHERE lab=? AND location_code=?",
-                (row["lab"] or "", row["location_code"] or ""),
-            ).fetchone()
-            row["details"] = dict(details) if details else None
+            row["details"] = details_map.get((row["lab"] or "", row["location_code"] or ""))
         return {"rows": rows}
 
 
@@ -1055,12 +1084,14 @@ def workflows():
                 ("counts", "stock_counts"),
             ]
         }
+        all_views = stock.views(conn)
         items = {
-            row["item_id"]: stock.view(conn, row["item_id"])
-            for row in conn.execute("SELECT item_id FROM stock_balances WHERE active=1")
+            item_id: item_view
+            for item_id, item_view in all_views.items()
+            if item_view.get("active")
         }
         for row in result["loans"] + result["purchases"] + result["counts"]:
-            row["item"] = items.get(row["item_id"]) or stock.view(conn, row["item_id"])
+            row["item"] = items.get(row["item_id"]) or all_views.get(row["item_id"]) or stock.view(conn, row["item_id"])
             if "due_at" in row:
                 row["overdue"] = (
                     stock.number(row["outstanding"]) > 0
@@ -1077,6 +1108,10 @@ def workflows():
 
 def history_rows(conn: sqlite3.Connection, query: dict, *, all_rows: bool = False) -> list[dict]:
     query = normalize_history_filters(query)
+    versions = {
+        int(row["item_id"]): row["version"]
+        for row in conn.execute("SELECT item_id, version FROM stock_balances").fetchall()
+    }
     result = []
     for row in conn.execute("SELECT * FROM stock_events ORDER BY id DESC"):
         entry = dict(row)
@@ -1094,7 +1129,10 @@ def history_rows(conn: sqlite3.Connection, query: dict, *, all_rows: bool = Fals
             "count",
             "state",
         )
-        entry["version"] = stock.ensure_balance(conn, entry["item_id"])["version"]
+        item_id = int(entry["item_id"])
+        if item_id not in versions:
+            versions[item_id] = stock.ensure_balance(conn, item_id)["version"]
+        entry["version"] = versions[item_id]
         result.append(entry)
     for row in conn.execute(
         "SELECT t.*,s.snapshot FROM inventory_transactions t LEFT JOIN legacy_snapshots s ON s.transaction_id=t.id ORDER BY t.id DESC"
@@ -1229,7 +1267,7 @@ def ai_status():
 def ai_check():
     from .genai import check_health
 
-    return check_health()
+    return check_health(force=True)
 
 
 @app.get("/api/notifications/config")

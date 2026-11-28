@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tarfile
 import tempfile
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,8 +16,8 @@ def backup(database: Path, directory: Path) -> Path:
     now = datetime.now(UTC)
     destination = directory / f"hourly-{now:%Y%m%dT%H%M%SZ}.db"
     with (
-        sqlite3.connect(f"file:{database}?mode=ro", uri=True) as source,
-        sqlite3.connect(destination) as target,
+        closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as source,
+        closing(sqlite3.connect(destination)) as target,
     ):
         source.backup(target)
         if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -25,7 +26,10 @@ def backup(database: Path, directory: Path) -> Path:
     verify_restore(destination)
     daily = directory / f"daily-{now:%Y%m%d}.db"
     if not daily.exists():
-        with sqlite3.connect(destination) as source, sqlite3.connect(daily) as target:
+        with (
+            closing(sqlite3.connect(destination)) as source,
+            closing(sqlite3.connect(daily)) as target,
+        ):
             source.backup(target)
         daily.chmod(0o600)
         photos = database.parent / "photos"
@@ -51,8 +55,8 @@ def verify_restore(snapshot: Path) -> dict:
     with tempfile.TemporaryDirectory(dir=snapshot.parent) as temporary:
         restored = Path(temporary) / "restored.db"
         with (
-            sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True) as source,
-            sqlite3.connect(restored) as target,
+            closing(sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(restored)) as target,
         ):
             source.backup(target)
             if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":

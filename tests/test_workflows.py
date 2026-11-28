@@ -3679,3 +3679,24 @@ def test_synonym_clarification_dedup_and_preview_delta_tags():
     assert "消耗扣减 16个" in preview_text
     assert "借出 14个，总库存不变" in preview_text
 
+
+def test_batched_ledger_views_matches_single_view(db):
+    item_a = make_item(db, name="量筒", spec="50mL", quantity=40)
+    item_b = make_item(db, name="容量瓶", spec="250mL", quantity=25)
+    operation(db, item_a, "consume", "3")
+    loan_res = operation(
+        db,
+        item_a,
+        "borrow",
+        "5",
+        borrower="陈老师",
+        purpose="滴定实验",
+        destination="203",
+        due_at="2026-12-10T12:00:00+08:00",
+    )
+    operation(db, item_a, "return", "2", loan_id=loan_res["loan_id"], return_state="cleaning")
+    operation(db, item_b, "inbound", "10")
+
+    batched = stock.views(db, [item_a, item_b])
+    assert batched[item_a] == stock.view(db, item_a)
+    assert batched[item_b] == stock.view(db, item_b)

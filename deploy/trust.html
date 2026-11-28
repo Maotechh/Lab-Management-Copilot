@@ -1,18 +1,219 @@
 <!doctype html>
 <html lang="zh-CN">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>实验室耗材助手：证书安装</title>
-<style>body{max-width:42rem;margin:3rem auto;padding:0 1.2rem;font:17px/1.8 system-ui;color:#17252a}a{color:#006b62}li{margin:.8rem 0}code{overflow-wrap:anywhere}</style>
-<h1>实验室耗材助手</h1>
-<p>业务网站使用学校内网 HTTPS。第一次使用前，请安装实验室根证书，并与维护者交付的 SHA-256 指纹核对。</p>
-<p><a href="/lab-root-ca.crt">下载实验室根证书</a></p>
-<ol>
-<li>iPhone：在 Safari 下载证书，在“设置”中安装已下载的描述文件，再进入“通用 → 关于本机 → 证书信任设置”，为实验室根证书开启完全信任。</li>
-<li>Android：在系统设置中搜索“安装证书”，选择 CA 证书并安装下载的文件。不同厂商的设置名称可能不同。</li>
-<li>电脑：将证书安装到系统信任的根证书目录，然后重新访问网站。</li>
-</ol>
-<p>证书指纹：<code>@@CA_FINGERPRINT@@</code></p>
-<p><a href="https://10.15.21.115">进入耗材管理网站</a></p>
-<p>iPhone 的后台通知需要将网站添加到主屏幕，再从主屏幕图标进入并允许通知。所有设备均需连接校园网或学校 VPN。</p>
+<title>实验室耗材助手 · 证书安装与访问引导</title>
+<style>
+  :root {
+    --bg: #f6f8fa;
+    --card: #ffffff;
+    --text: #14202b;
+    --muted: #52616f;
+    --line: #dde4ec;
+    --primary: #0f6cbd;
+    --primary-hover: #0c589a;
+    --primary-text: #ffffff;
+    --soft: #eef4fa;
+    --code-bg: #f1f5f9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11151c;
+      --card: #1a202c;
+      --text: #edf2f7;
+      --muted: #a0aec0;
+      --line: #2d3748;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --primary-text: #ffffff;
+      --soft: #1e293b;
+      --code-bg: #0f172a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px 16px 48px;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  main {
+    max-width: 44rem;
+    margin: 0 auto;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 28px 24px;
+    box-shadow: 0 8px 28px rgba(15, 23, 42, 0.06);
+  }
+  .eyebrow {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: var(--soft);
+    color: var(--primary);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  h1 {
+    margin: 12px 0 8px;
+    font-size: 24px;
+    line-height: 1.35;
+  }
+  p { margin: 10px 0; color: var(--muted); }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin: 20px 0 24px;
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 0 18px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--text);
+    font-weight: 600;
+    font-size: 14px;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .btn.primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--primary-text);
+  }
+  .btn.primary:hover { background: var(--primary-hover); }
+  .steps {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 12px;
+  }
+  .steps li {
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--soft);
+    color: var(--text);
+  }
+  .steps strong {
+    display: block;
+    margin-bottom: 4px;
+    font-size: 14px;
+  }
+  .fingerprint-box {
+    margin-top: 22px;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--code-bg);
+  }
+  .fingerprint-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .copy-btn {
+    min-height: 30px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  code {
+    display: block;
+    font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow-wrap: anywhere;
+    color: var(--text);
+  }
+  .note {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<main>
+  <span class="eyebrow">校园网 / VPN 内部服务</span>
+  <h1>实验室耗材智能管理助手</h1>
+  <p>业务网站采用学校内网 HTTPS 加密访问。首次在此设备使用前，请先下载并信任实验室根证书，或核对下方 SHA-256 指纹后直接进入网站。</p>
+  <div class="actions">
+    <a class="btn primary" href="/lab-root-ca.crt">下载实验室根证书 (.crt)</a>
+    <a class="btn" href="https://10.15.21.115">进入耗材管理网站</a>
+  </div>
+  <ol class="steps">
+    <li><strong>1. iPhone / iPad（Safari）</strong>下载证书后打开系统“设置 → 已下载描述文件”完成安装，再前往“设置 → 通用 → 关于本机 → 证书信任设置”，开启实验室根证书的完全信任。</li>
+    <li><strong>2. Android 手机</strong>在系统设置中搜索“安装证书”或“加密与凭据”，选择安装“CA 证书”，选中刚下载的证书文件即可。</li>
+    <li><strong>3. Windows / macOS 电脑</strong>双击证书安装到“受信任的根证书颁发机构”（Windows）或系统钥匙串并设为始终信任（macOS），重新打开浏览器访问。</li>
+  </ol>
+  <div class="fingerprint-box">
+    <div class="fingerprint-head">
+      <span>根证书 SHA-256 指纹</span>
+      <button type="button" class="copy-btn" id="copyFpBtn">复制指纹</button>
+    </div>
+    <code id="caFp">@@CA_FINGERPRINT@@</code>
+  </div>
+  <p class="note">提示：iPhone 如需接收后台库存预警通知，请使用 HTTPS 地址打开网站后通过“分享 → 添加到主屏幕”从桌面图标进入并允许通知。所有设备均需处于校园网或学校 VPN 环境。</p>
+</main>
+<script>
+  document.getElementById('copyFpBtn')?.addEventListener('click', async function () {
+    var el = document.getElementById('caFp');
+    var text = (el?.textContent || '').trim();
+    if (!text) return;
+    var btn = this;
+    var copied = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (_) {}
+    if (!copied) {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      try { copied = document.execCommand('copy'); } catch (_) {}
+      ta.remove();
+    }
+    if (!copied && el && window.getSelection && document.createRange) {
+      var range = document.createRange();
+      range.selectNodeContents(el);
+      var sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      btn.textContent = '已选中，请复制';
+      setTimeout(function () { btn.textContent = '复制指纹'; }, 2200);
+      return;
+    }
+    if (copied) {
+      btn.textContent = '已复制';
+      setTimeout(function () { btn.textContent = '复制指纹'; }, 1800);
+    }
+  });
+</script>
+</body>
 </html>

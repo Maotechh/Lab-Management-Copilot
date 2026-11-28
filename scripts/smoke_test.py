@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import tempfile
@@ -43,7 +44,7 @@ def execute(conn, kind, data):
 def main():
     with (
         tempfile.TemporaryDirectory() as directory,
-        connect(Path(directory) / "test.db") as conn,
+        contextlib.closing(connect(Path(directory) / "test.db")) as conn,
     ):
         init_db(conn)
         summary = import_all_sources(conn)

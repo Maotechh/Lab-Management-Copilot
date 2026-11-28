@@ -93,7 +93,7 @@ def get_stats(conn: sqlite3.Connection) -> dict[str, Any]:
 
     from .ledger import number, text
 
-    items = search_items(conn, limit=1_000_000)
+    items = search_items(conn, limit=1_000_000, include_details=False)
     item_count = len(items)
     source_count = conn.execute("SELECT COUNT(*) FROM source_rows").fetchone()[0]
     txn_count = conn.execute("SELECT COUNT(*) FROM inventory_transactions").fetchone()[
@@ -133,6 +133,8 @@ def search_items(
     ends_at: str | None = None,
     offset: int = 0,
     location_code: str | None = None,
+    *,
+    include_details: bool = True,
 ) -> list[dict[str, Any]]:
     params: list[Any] = []
     where: list[str] = ["1 = 1"]
@@ -166,8 +168,11 @@ def search_items(
         if lab and lab != requested_room:
             return []
         lab, q = requested_room, ""
+    from .ledger import number, views
+    from .matching import same_material
+
     query = normalize_text(q)
-    ranked: list[dict[str, Any]] = []
+    candidates: list[dict[str, Any]] = []
     for row in rows:
         room = physical_room(row)
         if room_query and lab is None and room != requested_room:
@@ -180,15 +185,15 @@ def search_items(
         codes = cabinet_codes(row["location_code"])
         if len(codes) > 1:
             row["shared_location_quantity"] = True
-        from .ledger import view
-
-        details = view(conn, row["id"], starts_at, ends_at)
-        if not details["active"]:
+        candidates.append(row)
+    views_map = views(conn, candidates, starts_at, ends_at)
+    ranked: list[dict[str, Any]] = []
+    for row in candidates:
+        details = views_map.get(row["id"])
+        if not details or not details["active"]:
             continue
         row.update(details)
         score = score_item(row, query, alias_map.get(row["id"], []))
-        from .matching import same_material
-
         if query and (same_material(q, "", row["item_name"], row.get("spec")) or beaker_capacity_match(q, row)):
             score = 100
         if query and score < 40:
@@ -196,8 +201,6 @@ def search_items(
         row["score"] = round(score, 2)
         row["quantity_text"] = quantity_to_text(row["quantity"])
         row["threshold_text"] = quantity_to_text(row["threshold"])
-        from .ledger import number
-
         row["low_stock"] = bool(
             row["threshold"]
             and number(row["available_quantity"]) < number(row["threshold"])
@@ -218,10 +221,11 @@ def search_items(
             key=lambda item: (item["low_stock"], item["updated_at"]), reverse=True
         )
     limited = ranked[max(offset, 0):max(offset, 0) + limit]
-    counted = {row[0] for row in conn.execute("SELECT DISTINCT c.item_id FROM stock_counts c JOIN stock_events e ON e.id=c.event_id WHERE e.action='count' AND e.reversed_by IS NULL")}
-    for item in limited:
-        item['count_status'] = '待核对' if item['review_reason'] else '已实盘' if item['id'] in counted else '未实盘'
-    attach_latest_transactions(conn, limited)
+    if include_details and limited:
+        counted = {row[0] for row in conn.execute("SELECT DISTINCT c.item_id FROM stock_counts c JOIN stock_events e ON e.id=c.event_id WHERE e.action='count' AND e.reversed_by IS NULL")}
+        for item in limited:
+            item['count_status'] = '待核对' if item['review_reason'] else '已实盘' if item['id'] in counted else '未实盘'
+        attach_latest_transactions(conn, limited)
     return limited
 
 
@@ -288,14 +292,37 @@ def transaction_candidates(
 def attach_latest_transactions(
     conn: sqlite3.Connection, items: list[dict[str, Any]]
 ) -> None:
-    for item in items:
-        recent = conn.execute(
-            "SELECT * FROM stock_events WHERE item_id=? ORDER BY id DESC LIMIT 1",
-            (item["id"],),
-        ).fetchone()
-        if recent:
-            from .ledger import text
+    if not items:
+        return
+    from .ledger import text
 
+    recent_by_item = {
+        int(row["item_id"]): dict(row)
+        for row in conn.execute(
+            "SELECT * FROM stock_events WHERE id IN (SELECT MAX(id) FROM stock_events GROUP BY item_id)"
+        ).fetchall()
+    }
+    missing_ids = [int(item["id"]) for item in items if int(item["id"]) not in recent_by_item]
+    txn_by_item: dict[int, dict[str, Any]] = {}
+    if missing_ids:
+        wanted = set(missing_ids)
+        for row in conn.execute(
+            """
+            SELECT item_id, id, action, delta_quantity, quantity_after, unit, note,
+                   source_type, undone_by, created_at
+            FROM inventory_transactions
+            ORDER BY created_at DESC, id DESC
+            """
+        ).fetchall():
+            item_id = int(row["item_id"])
+            if item_id in wanted and item_id not in txn_by_item:
+                txn_dict = dict(row)
+                txn_dict.pop("item_id", None)
+                txn_by_item[item_id] = txn_dict
+
+    for item in items:
+        recent = recent_by_item.get(int(item["id"]))
+        if recent is not None:
             latest = dict(recent)
             snapshot = json.loads(latest["snapshot"])
             latest.update(snapshot)
@@ -325,21 +352,11 @@ def attach_latest_transactions(
             latest["quantity_after_text"] = text(latest.get("quantity_after", 0))
             item["latest_transaction"] = latest
             continue
-        txn = conn.execute(
-            """
-            SELECT id, action, delta_quantity, quantity_after, unit, note,
-                   source_type, undone_by, created_at
-            FROM inventory_transactions
-            WHERE item_id = ?
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            """,
-            (item["id"],),
-        ).fetchone()
+        txn = txn_by_item.get(int(item["id"]))
         if not txn:
             item["latest_transaction"] = None
             continue
-        latest = row_to_dict(txn) or {}
+        latest = dict(txn)
         latest["action_label"] = ACTION_LABELS.get(latest["action"], latest["action"])
         latest["delta_quantity_text"] = quantity_to_text(latest["delta_quantity"])
         latest["quantity_after_text"] = quantity_to_text(latest["quantity_after"])
@@ -1058,7 +1075,7 @@ def list_locations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     from .ledger import number, text
 
     grouped = {}
-    for item in search_items(conn, limit=1_000_000):
+    for item in search_items(conn, limit=1_000_000, include_details=False):
         key = (item["lab"] or "", item["location_code"] or "")
         row = grouped.setdefault(
             key,

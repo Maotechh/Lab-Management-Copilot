@@ -162,3 +162,84 @@ def test_deployment_preflight_is_read_only(tmp_path, monkeypatch, endpoint, key,
         assert calls[0][:2] == ("POST", expected_path) and calls[0][3]["Authorization"] == "Bearer test"
     else:
         assert not calls
+
+
+@pytest.mark.anyio
+async def test_relay_records_redacted_upstream_failure_and_clears_on_success(app, monkeypatch):
+    relay.clear_upstream_failure()
+
+    mock_upstream(
+        monkeypatch,
+        lambda _: httpx.Response(
+            429,
+            stream=Chunks([b"secret-key-detail"]),
+            headers={"Content-Type": "application/json"},
+        ),
+    )
+    resp_429 = await post(app)
+    assert resp_429.status_code == 502
+    failure_429 = relay.recent_upstream_failure()
+    assert failure_429 is not None
+    assert failure_429["kind"] == "rate_limited"
+    assert "429" in failure_429["reason"]
+    assert "secret" not in failure_429["reason"]
+
+    mock_upstream(
+        monkeypatch,
+        lambda _: httpx.Response(
+            200,
+            stream=Chunks([b"data: {}\n\n"], fail=True),
+            headers={"Content-Type": "text/event-stream"},
+        ),
+    )
+    await post(app)
+    failure_drop = relay.recent_upstream_failure()
+    assert failure_drop is not None
+    assert failure_drop["kind"] == "stream_interrupted"
+    assert "断开" in failure_drop["reason"]
+    assert "sensitive" not in failure_drop["reason"]
+
+    mock_upstream(
+        monkeypatch,
+        lambda _: httpx.Response(
+            200,
+            stream=Chunks([b'data: {"type":"response.completed"}\n\n']),
+            headers={"Content-Type": "text/event-stream"},
+        ),
+    )
+    ok_resp = await post(app)
+    assert ok_resp.status_code == 200
+    assert relay.recent_upstream_failure() is None
+
+@pytest.mark.anyio
+async def test_relay_records_truncated_sse_and_failed_event(app, monkeypatch):
+    relay.clear_upstream_failure()
+
+    mock_upstream(
+        monkeypatch,
+        lambda _: httpx.Response(
+            200,
+            stream=Chunks([b'event: response.created\ndata: {"type":"response.created"}\n\n']),
+            headers={"Content-Type": "text/event-stream"},
+        ),
+    )
+    await post(app)
+    truncated = relay.recent_upstream_failure()
+    assert truncated is not None
+    assert truncated["kind"] == "stream_interrupted"
+    assert "断开" in truncated["reason"]
+
+    mock_upstream(
+        monkeypatch,
+        lambda _: httpx.Response(
+            200,
+            stream=Chunks([b'data: {"type":"response.failed","error":{"message":"sensitive-upstream"}}\n\n']),
+            headers={"Content-Type": "text/event-stream"},
+        ),
+    )
+    await post(app)
+    failed_ev = relay.recent_upstream_failure()
+    assert failed_ev is not None
+    assert failed_ev["kind"] == "stream_error"
+    assert "sensitive" not in failed_ev["reason"]
+

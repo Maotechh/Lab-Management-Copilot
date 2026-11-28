@@ -10,6 +10,7 @@ import sqlite3
 import tarfile
 import tempfile
 import uuid
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -50,7 +51,7 @@ def permissions(root: Path) -> dict:
 
 
 def database_digest(path: Path) -> dict:
-    with sqlite3.connect(f'file:{path}?mode=ro', uri=True) as conn:
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         if conn.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
             raise ValueError('Database integrity check failed')
         result = {}
@@ -77,7 +78,7 @@ def create(destination: Path, roots: dict[str, Path], database_relative: str, ve
     # Explicit checkpoint also detects a writer that failed to stop. Never copy
     # a live WAL alongside a database whose pages can change independently.
     source_database = roots[name] / relative
-    with sqlite3.connect(source_database, timeout=1) as conn:
+    with closing(sqlite3.connect(source_database, timeout=1)) as conn, conn:
         if conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] != 0:
             raise ValueError('Database still has active writers or readers')
     source_counts = database_digest(source_database)
@@ -101,7 +102,7 @@ def create(destination: Path, roots: dict[str, Path], database_relative: str, ve
         manifest = {'format': 1, 'created_at': datetime.now(UTC).isoformat(), 'roots': metadata,
                     'database': database_relative, 'database_tables': counts, 'versions': versions,
                     'files': inventory(payload), 'permissions': modes}
-        (staging / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+        (staging / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding='utf-8')
         with tarfile.open(staging / 'payload.tar.gz', 'w:gz') as archive:
             archive.add(payload, arcname='payload', recursive=True)
         shutil.rmtree(payload)
@@ -112,7 +113,7 @@ def create(destination: Path, roots: dict[str, Path], database_relative: str, ve
 
 
 def extract_verified(snapshot: Path, target: Path) -> dict:
-    manifest = json.loads((snapshot / 'manifest.json').read_text())
+    manifest = json.loads((snapshot / 'manifest.json').read_text(encoding='utf-8'))
     if manifest.get('format') != 1:
         raise ValueError('Unsupported snapshot format')
     with tarfile.open(snapshot / 'payload.tar.gz', 'r:gz') as archive:
@@ -143,7 +144,7 @@ def restore(snapshot: Path, destination_root: Path) -> dict:
             path = Path(metadata['path'])
             if not name.isidentifier() or not path.is_absolute() or '..' in path.parts or len(path.parts) < 3:
                 raise ValueError('Invalid restoration root')
-            target = destination_root / path.relative_to('/')
+            target = destination_root / path.relative_to(path.anchor)
             if target.is_symlink():
                 raise ValueError('Restoration root must not be a symbolic link')
             targets[name] = target
@@ -214,7 +215,7 @@ def main():
         roots = {name: Path(path) for name, path in pairs}
         if len(roots) != len(pairs) or not roots:
             raise ValueError('Provide distinct backup roots')
-        versions = json.loads(args.versions.read_text()) if args.versions else {}
+        versions = json.loads(args.versions.read_text(encoding='utf-8')) if args.versions else {}
         create(args.snapshot, roots, args.database, versions)
     elif args.action == 'verify':
         verify(args.snapshot)

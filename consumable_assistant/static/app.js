@@ -239,6 +239,11 @@ async function updateChatSnapshot(id = state.chatConversationId) {
   restoreChatTask(state.chatSnapshot.tasks || []);
   $('#olderMessages').hidden = !chatOlderCursor;
   renderChatRuns(state.chatSnapshot.runs || [], state.chatSnapshot.activities || []);
+  const prevLatestRun = previousSnapshot?.runs?.[0];
+  const nextLatestRun = state.chatSnapshot.runs?.[0];
+  if (previousSnapshot && nextLatestRun && ['failed', 'completed'].includes(nextLatestRun.status) && (`${prevLatestRun?.run_id}:${prevLatestRun?.status}` !== `${nextLatestRun.run_id}:${nextLatestRun.status}`)) {
+    window.loadAI?.().catch(() => {});
+  }
   if (!chatEvents) {
     chatEvents = new EventSource(`/api/chat/conversations/${id}/events?after=${state.chatSnapshot.last_event_id || 0}`);
     const refresh = () => {
@@ -248,18 +253,25 @@ async function updateChatSnapshot(id = state.chatConversationId) {
     for (const kind of ['message','run','tool','task']) chatEvents.addEventListener(kind, refresh);
     const stream=chatEvents;
     let connectionRevision=0;
+    let hadError=false;
     chatEvents.onopen = async () => {
       if(state.chatConversationId!==id||chatEvents!==stream)return;
+      if(!hadError){
+        state.chatConnected=true; $('#chatConnection').textContent='共享对话已连接';
+        window.updatePlanUI?.(false);
+        return;
+      }
       const revision=++connectionRevision;
       state.chatConnected=false; window.updatePlanUI?.(false);
       try {
         await updateChatSnapshot(id);
         if(state.chatConversationId!==id||chatEvents!==stream||connectionRevision!==revision)return;
+        hadError=false;
         state.chatConnected=true; $('#chatConnection').textContent='共享对话已连接';
       } catch(error) { showError(error); }
       window.updatePlanUI?.(false);
     };
-    chatEvents.onerror = () => { if(state.chatConversationId!==id||chatEvents!==stream)return; ++connectionRevision; state.chatConnected=false; $('#chatConnection').textContent = '正在重新连接，显示的是此前保存的内容'; window.updatePlanUI?.(false); };
+    chatEvents.onerror = () => { if(state.chatConversationId!==id||chatEvents!==stream)return; hadError=true; ++connectionRevision; state.chatConnected=false; $('#chatConnection').textContent = '正在重新连接，显示的是此前保存的内容'; window.updatePlanUI?.(false); };
   }
 }
 
@@ -318,20 +330,104 @@ async function ensureChatConversationOnce() {
   await refreshConversationList();
 }
 
+function formatRunError(error) {
+  if (!error) return '';
+  const labels = {
+    MODEL_FAILED: '模型连接中断或未完成回复',
+    DSH_TIMEOUT: '模型响应超时',
+    DSH_DISCONNECTED: '模型服务连接中断',
+    DSH_UNAVAILABLE: '智能对话服务暂时不可用',
+    DSH_INVALID_RESPONSE: '模型返回格式异常',
+    DSH_CONFIGURATION: '模型服务配置有误',
+    RUN_LIMIT: '处理步骤超出上限',
+    BUSINESS_CALLBACK_FAILED: '本地库存工具调用异常',
+  };
+  return labels[error] || error;
+}
+
 function renderChatRuns(runs, activities = []) {
   const labels = {queued:'排队中',running:'正在处理',failed:'处理失败',cancelled:'已取消',completed:'已完成'};
-  $('#chatRunStatus').innerHTML = runs.filter(run => ['queued','running','failed','cancelled'].includes(run.status)).slice(0,8).map(run => {
+  const activeRuns = runs.filter(run => ['queued','running'].includes(run.status));
+  const visibleRuns = activeRuns.length ? activeRuns : (runs[0]?.status === 'failed' ? [runs[0]] : []);
+  $('#chatRunStatus').innerHTML = visibleRuns.slice(0, 8).map(run => {
     const runId = escapeHtml(run.run_id);
+    const actor = escapeHtml(run.actor || '当前对话');
+    const errorLabel = run.result?.error_detail || formatRunError(run.error);
+    const retry = run.status === 'failed'
+      ? `<button type="button" class="quiet" data-retry-run="${runId}" ${state.retryingRunId === run.run_id ? 'disabled' : ''}>${state.retryingRunId === run.run_id ? '正在重发…' : '重新发送'}</button>`
+      : '';
     const copy = run.status === 'failed' && /^[0-9a-f]{32}$/.test(run.run_id)
       ? `<button type="button" class="quiet" data-copy-run="${runId}">复制运行编号</button>`
       : '';
-    return `<div class="run-status" data-status="${escapeHtml(run.status)}"><span>${escapeHtml(run.actor)}：${run.cancel_requested?'正在取消':labels[run.status]}${run.error ? `，${escapeHtml(run.error)}` : ''}</span>${copy}${['queued','running'].includes(run.status) ? `<button type="button" data-cancel-run="${runId}" ${run.cancel_requested?'disabled':''}>取消运行</button>` : ''}</div>${activities.filter(entry=>entry.run_id===run.run_id).map(entry=>`<details class="chat-tool-process"><summary>${escapeHtml(toolActivityLabel(entry.name))}</summary><div class="chat-tool-details">${entry.error?escapeHtml(entry.error):run.status==='running'?'工具已经返回结果，助手正在继续处理':'工具结果已经保存'}</div></details>`).join('')}`;
+    return `<div class="run-status" data-status="${escapeHtml(run.status)}"><span>${actor}：${run.cancel_requested?'正在取消':labels[run.status]}${errorLabel ? `（${escapeHtml(errorLabel)}）` : ''}</span>${retry}${copy}${['queued','running'].includes(run.status) ? `<button type="button" data-cancel-run="${runId}" ${run.cancel_requested?'disabled':''}>取消运行</button>` : ''}</div>${activities.filter(entry=>entry.run_id===run.run_id&&(['queued','running'].includes(run.status)||entry.error)).map(entry=>`<details class="chat-tool-process"><summary>${escapeHtml(toolActivityLabel(entry.name))}</summary><div class="chat-tool-details">${entry.error?escapeHtml(entry.error):run.status==='running'?'工具已经返回结果，助手正在继续处理':'工具结果已经保存'}</div></details>`).join('')}`;
   }).join('');
-  state.activeChatRun = runs.find(run=>['running','queued'].includes(run.status));
+  state.activeChatRun = activeRuns[0] || null;
   window.updateComposerState?.();
 }
 
+function findPrecedingUserMessage(messageId) {
+  let previousUser = null;
+  for (const entry of state.chatLoadedMessages || []) {
+    if (String(entry.id) === String(messageId)) break;
+    if (entry.role === 'user') previousUser = entry;
+  }
+  return previousUser;
+}
+
+async function retryFailedRun(runId) {
+  if (!runId || state.retryingRunId || state.chatSending) return;
+  state.retryingRunId = runId;
+  renderChatRuns(state.chatSnapshot?.runs || [], state.chatSnapshot?.activities || []);
+  try {
+    await chatApi(`/api/chat/runs/${encodeURIComponent(runId)}/retry`, {method:'POST'});
+    toast('已重新发送消息');
+    await updateChatSnapshot();
+  } catch (error) {
+    showError(error);
+  } finally {
+    state.retryingRunId = null;
+    renderChatRuns(state.chatSnapshot?.runs || [], state.chatSnapshot?.activities || []);
+  }
+}
+window.retryFailedRun = retryFailedRun;
+
+async function retryChatMessage(messageId) {
+  const message = (state.chatLoadedMessages || []).find(entry => String(entry.id) === String(messageId));
+  const runId = message?.result?.run_id;
+  if (runId) {
+    await retryFailedRun(runId);
+    return;
+  }
+  const previousUser = findPrecedingUserMessage(messageId);
+  if (!previousUser || !String(previousUser.content || '').trim()) {
+    toast('未找到可重新发送的原消息');
+    return;
+  }
+  $('#chatText').value = previousUser.content;
+  $('#chatText').dispatchEvent(new Event('input', {bubbles:true}));
+  await sendChatMessage();
+}
+window.retryChatMessage = retryChatMessage;
+
+function editRetryChatMessage(messageId) {
+  const previousUser = findPrecedingUserMessage(messageId);
+  if (!previousUser) {
+    toast('未找到上一条提问内容');
+    return;
+  }
+  $('#chatText').value = previousUser.content || '';
+  $('#chatText').dispatchEvent(new Event('input', {bubbles:true}));
+  $('#chatText').focus();
+  toast('已填入原问题，修改后可重新发送');
+}
+window.editRetryChatMessage = editRetryChatMessage;
+
 $('#chatRunStatus').addEventListener('click', async event => {
+  const retryButton = event.target.closest('[data-retry-run]');
+  if (retryButton) {
+    await retryFailedRun(retryButton.dataset.retryRun);
+    return;
+  }
   const button = event.target.closest('[data-copy-run]');
   if (!button) return;
   const runId = button.dataset.copyRun;
@@ -421,8 +517,10 @@ function chatMessageContent(message) {
   const attachments = (result.attachments || []).map(file => `<span class="chat-file-chip"><i data-lucide="paperclip" class="icon-sm"></i>${escapeHtml(file.filename)}</span>`).join('');
   const text=message.content || result.reply || '';
   const body=message.role==='user'?escapeHtml(text):(window.LabMarkdown?.render(text)||escapeHtml(text));
-  const actions=message.role==='assistant'?`<div class="chat-message-actions"><button type="button" class="quiet icon-only" data-copy-message="${escapeHtml(message.id)}" aria-label="复制回复" title="复制回复"><svg aria-hidden="true"><use href="/static/dsh/icons.svg#copy-outline"/></svg></button><time>${escapeHtml(formatDate(message.created_at))}</time></div>`:'';
-  return `<div class="chat-message-role">${message.role === 'user' ? escapeHtml(message.actor || '老师') : '耗材助手'} · ${escapeHtml(formatDate(message.created_at))}</div>${attachments}${detail}<div class="chat-message-body ${message.role==='assistant'?'dsh-md-markdown':''}">${body}</div>${toolResults}${completed}${previous}${result.status === 'pending_confirmation' ? '<div class="chat-result"><p>已生成变更预览，请核对计划中的数量、位置与关联记录。</p></div>' : ''}${actions}`;
+  const retryable=message.role==='assistant'&&['failed','cancelled'].includes(result.status);
+  const retryActions=retryable?`<button type="button" class="quiet" data-retry-message="${escapeHtml(message.id)}">重新发送</button><button type="button" class="quiet" data-edit-retry="${escapeHtml(message.id)}">编辑重发</button>`:'';
+  const actions=message.role==='assistant'?`<div class="chat-message-actions"><button type="button" class="quiet icon-only" data-copy-message="${escapeHtml(message.id)}" aria-label="复制回复" title="复制回复"><svg aria-hidden="true"><use href="/static/dsh/icons.svg#copy-outline"/></svg></button>${retryActions}<time>${escapeHtml(formatDate(message.created_at))}</time></div>`:'';
+  return `<div class="chat-message-role">${message.role === 'user' ? escapeHtml(message.actor || '老师') : '耗材助手'} · ${escapeHtml(formatDate(message.created_at))}</div>${attachments}${detail}<div class="chat-message-body ${message.role==='assistant'?'dsh-md-markdown':''}"${result.status==='failed'?' data-result-status="failed"':''}>${body}</div>${toolResults}${completed}${previous}${result.status === 'pending_confirmation' ? '<div class="chat-result"><p>已生成变更预览，请核对计划中的数量、位置与关联记录。</p></div>' : ''}${actions}`;
 }
 
 const chatMessageRenderCache = new WeakMap();
@@ -920,6 +1018,7 @@ function formatDate(value) {
 
 async function loadAlerts() {
   const data = await api("/api/alerts");
+  state.alertsData = data;
   $("#alertRows").innerHTML = data.rows.map((row) => `
     <tr>
       <td data-label="类别">${escapeHtml(row.category)}</td>
@@ -1349,6 +1448,7 @@ async function exportPrepareRows() {
 
 async function loadLocations() {
   const data = await api("/api/locations");
+  state.locationsData = data;
   state.locations = data.rows || [];
   const selected = $("#sourceLocationSelect").value;
   $("#sourceLocationSelect").innerHTML = `<option value="">选择原位置</option>${state.locations.map((location) => `

@@ -10,13 +10,20 @@ import httpx
 
 DSH_FAILURE_CODES = frozenset({
     "MODEL_FAILED", "BUSINESS_CALLBACK_FAILED", "RUN_LIMIT", "DSH_UNAVAILABLE",
-    "DSH_INVALID_RESPONSE", "DSH_CONFIGURATION",
+    "DSH_TIMEOUT", "DSH_DISCONNECTED", "DSH_INVALID_RESPONSE", "DSH_CONFIGURATION",
 })
 
 
 def result_error_code(result: dict) -> str:
-    status = result.get("status") if isinstance(result, dict) else None
-    return status if isinstance(status, str) and status in DSH_FAILURE_CODES else "DSH_FAILED"
+    if not isinstance(result, dict):
+        return "DSH_FAILED"
+    status = result.get("status")
+    if isinstance(status, str) and status in DSH_FAILURE_CODES:
+        return status
+    error = result.get("error")
+    if isinstance(error, str) and error in DSH_FAILURE_CODES:
+        return error
+    return "DSH_FAILED"
 
 
 class DSHUnavailable(RuntimeError):
@@ -42,12 +49,32 @@ def run_dsh(payload: dict) -> dict:
             response.raise_for_status()
             result = response.json()
         if not isinstance(result, dict) or not isinstance(result.get("status"), str):
-            raise DSHUnavailable("DSH 返回内容未通过校验", "DSH_INVALID_RESPONSE")
-        if not isinstance(result, dict) or result.get("runId") != payload["runId"] or not isinstance(result.get("reply", ""), str):
-            raise DSHUnavailable("DSH 返回内容未通过校验")
+            raise DSHUnavailable("本地对话服务返回格式异常，消息已保存，可直接点击“重新发送”重试。", "DSH_INVALID_RESPONSE")
+        if result.get("runId") != payload["runId"] or not isinstance(result.get("reply", ""), str):
+            raise DSHUnavailable("本地对话服务返回内容校验未通过，消息已保存，可直接点击“重新发送”重试。", "DSH_INVALID_RESPONSE")
         return result
+    except DSHUnavailable:
+        raise
+    except httpx.TimeoutException as exc:
+        raise DSHUnavailable(
+            "等待模型响应超时（超过单轮时限），您的消息与已完成的查询结果已保存，可直接点击“重新发送”重试。",
+            "DSH_TIMEOUT",
+        ) from exc
+    except httpx.ConnectError as exc:
+        raise DSHUnavailable(
+            "本地对话服务（DSH）暂时未就绪或正在重启，您的消息已保存，请稍候点击“重新发送”重试。",
+            "DSH_UNAVAILABLE",
+        ) from exc
+    except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+        raise DSHUnavailable(
+            "与本地对话服务的连接中途断开，您的消息已保存，可直接点击“重新发送”重试。",
+            "DSH_DISCONNECTED",
+        ) from exc
     except (httpx.HTTPError, ValueError) as exc:
-        raise DSHUnavailable("校内对话服务暂时不可用，消息已保存。可以在服务恢复后发送继续说明。") from exc
+        raise DSHUnavailable(
+            "对话服务暂时不可用，您的消息已保存，可在服务恢复后点击“重新发送”或发送继续说明。",
+            "DSH_UNAVAILABLE",
+        ) from exc
 
 
 def cancel_dsh(run_id: str) -> None:

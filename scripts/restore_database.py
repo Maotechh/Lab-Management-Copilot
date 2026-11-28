@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from backup_database import verify_restore
@@ -12,8 +13,8 @@ def restore(snapshot: Path, database: Path) -> None:
     verify_restore(snapshot)
     candidate = database.with_suffix(".restore.tmp")
     with (
-        sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True) as source,
-        sqlite3.connect(candidate) as target,
+        closing(sqlite3.connect(Path(snapshot).resolve().as_uri() + "?mode=ro", uri=True)) as source,
+        closing(sqlite3.connect(candidate)) as target,
     ):
         source.backup(target)
     candidate.chmod(0o640)

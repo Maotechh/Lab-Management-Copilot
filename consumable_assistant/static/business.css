@@ -97,6 +97,11 @@
 .toolbar select {
   max-width: 100%;
 }
+.toolbar > label:not(.file-picker) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .toolbar label,
 .field-label {
   color: var(--muted);
@@ -463,6 +468,9 @@ dd {
 pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+pre:empty {
+  display: none;
 }
 #locationPhotos {
   display: grid;

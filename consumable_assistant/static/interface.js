@@ -104,7 +104,7 @@ document.addEventListener('click',event=>{
   const prompt=event.target.closest('[data-compose]');if(prompt)composeMessage(prompt.dataset.compose);
   const open=event.target.closest('[data-open-review]');if(open)setReviewOpen(true);
   if(event.target.closest('[data-new-conversation]'))createSharedConversation().catch(showError);
-  if(event.target.closest('[data-open-settings]')){if($('#navigationDialog').open)$('#navigationDialog').close();$('#settingsDialog').showModal();$('#deviceId').textContent=localStorage.getItem('lab-device')||'尚未生成';}
+  if(event.target.closest('[data-open-settings], .composer-model[data-ai-state="unavailable"]')){if($('#navigationDialog').open)$('#navigationDialog').close();$('#settingsDialog').showModal();$('#deviceId').textContent=localStorage.getItem('lab-device')||'尚未生成';window.loadAI?.().catch(()=>{});}
   const close=event.target.closest('[data-close-dialog]');if(close)close.closest('dialog').close();
 });
 $('#quickSearch').addEventListener('click',()=>{navigateTo('search');$('#searchInput').focus();});
@@ -159,6 +159,10 @@ new ResizeObserver(()=>{
 $('#chatMessages').addEventListener('click',async event=>{
   const code=event.target.closest('[data-copy-code]');
   if(code){try{await navigator.clipboard.writeText(code.closest('.dsh-code-block').querySelector('code').textContent);toast('代码已复制');}catch{toast('无法访问剪贴板，请选择代码后复制');}return;}
+  const retry=event.target.closest('[data-retry-message]');
+  if(retry){await window.retryChatMessage?.(retry.dataset.retryMessage);return;}
+  const editRetry=event.target.closest('[data-edit-retry]');
+  if(editRetry){window.editRetryChatMessage?.(editRetry.dataset.editRetry);return;}
   const button=event.target.closest('[data-copy-message]');if(!button)return;
   const message=state.chatLoadedMessages.find(entry=>String(entry.id)===button.dataset.copyMessage);
   if(!message)return;

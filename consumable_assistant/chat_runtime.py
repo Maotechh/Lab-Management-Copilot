@@ -336,19 +336,35 @@ def process_run(conn, run: dict, dispatch_fn, history_fn) -> dict:
                 else:
                     response = {"status": "answered", "reply": verified_reply(reply, tools), "tool_results": tools}
             else:
-                response = {"status": "failed", "reply": "本次对话处理未完成，输入和任务已保存。可以发送继续说明。"}
-                response["error_code"] = result_error_code(result)
-                if refreshed:
+                error_code = result_error_code(result)
+                failure_reply, health_detail = _describe_run_failure(error_code, tools)
+                response = {"status": "failed", "reply": failure_reply, "error_code": error_code}
+                if health_detail:
+                    response["error_detail"] = health_detail
+                if tools:
                     response["tool_results"] = tools
+                return finish(conn, run, response, health_detail=health_detail)
         return finish(conn, run, response)
     except chat.PlanChanged as exc:
         return finish(conn, run, exc.response)
     except (DSHUnavailable, ValueError) as exc:
         conn.rollback()
+        prior_tools = [
+            {"tool": item["name"], "result": json.loads(item["result_json"])}
+            for item in conn.execute("SELECT name,result_json FROM chat_tool_calls WHERE run_id=? ORDER BY id", (run["id"],))
+        ]
         response = {"status": "failed", "reply": str(exc)}
+        health_detail = None
         if isinstance(exc, DSHUnavailable):
             response["error_code"] = exc.code
-        return finish(conn, run, response)
+            failure_reply, health_detail = _describe_run_failure(exc.code, prior_tools)
+            if health_detail:
+                response["error_detail"] = health_detail
+            if prior_tools:
+                response["reply"] = failure_reply
+        if prior_tools:
+            response["tool_results"] = prior_tools
+        return finish(conn, run, response, health_detail=health_detail)
 
 
 CLARIFICATION_FIELDS = {
@@ -561,7 +577,86 @@ def verified_reply(model_text: str, tools: list[dict]) -> str:
     return "请说明要查询或处理的耗材、规格、位置和操作内容，也可以添加清单附件。当前没有执行新的业务变更。"
 
 
-def finish(conn, run: dict, response: dict) -> dict:
+def _describe_run_failure(error_code: str, tools: list[dict]) -> tuple[str, str | None]:
+    from .school_relay import recent_upstream_failure
+
+    prefix = "本轮已完成的查询或核对结果已保留在下方；" if tools else ""
+    if error_code == "MODEL_FAILED":
+        upstream = recent_upstream_failure()
+        reason = str(upstream.get("reason") or "") if upstream else ""
+        if reason:
+            return (
+                f"模型连接中断（{reason}），本次对话处理未完成。{prefix}您的输入已保存，可直接点击下方「重新发送」重试，无需重新输入。",
+                reason,
+            )
+        return (
+            f"与模型的连接中途断开或网关响应异常，本次对话处理未完成。{prefix}您的输入已保存，可直接点击下方「重新发送」重试，无需重新输入。",
+            "模型连接中断或网关响应异常",
+        )
+    if error_code == "RUN_LIMIT":
+        return (
+            f"本次问题涉及的查询步骤较多，已达到单轮工具调用上限，处理未完成。{prefix}建议缩小查询范围或分步说明，也可点击「编辑重发」调整后重试。",
+            None,
+        )
+    if error_code == "BUSINESS_CALLBACK_FAILED":
+        return (
+            f"模型调用业务核对接口时连接异常，本次处理未完成。{prefix}已确认的库存数据不受影响，可直接点击「重新发送」重试。",
+            None,
+        )
+    if error_code == "DSH_CONFIGURATION":
+        return (
+            "对话服务配置未就绪，请联系管理员检查模型网关与服务密钥配置。",
+            "对话服务配置未就绪",
+        )
+    if error_code == "DSH_INVALID_RESPONSE":
+        return (
+            f"对话服务返回格式异常，本次处理未完成。{prefix}您的输入已保存，可直接点击「重新发送」重试。",
+            "对话服务返回格式异常",
+        )
+    if error_code == "DSH_TIMEOUT":
+        return (
+            f"等待模型或对话服务响应超时，本次对话处理未完成。{prefix}您的输入已保存，可直接点击下方「重新发送」重试。",
+            "等待模型或对话服务响应超时",
+        )
+    if error_code == "DSH_DISCONNECTED":
+        return (
+            f"与本地对话服务的连接中途断开，本次对话处理未完成。{prefix}您的输入已保存，可直接点击下方「重新发送」重试。",
+            "与本地对话服务连接中断",
+        )
+    if error_code == "DSH_UNAVAILABLE":
+        return (
+            f"本地对话服务暂时未就绪或正在重启，本次对话处理未完成。{prefix}您的输入已保存，请稍候点击下方「重新发送」重试。",
+            "本地对话服务暂时未就绪",
+        )
+    return (
+        f"对话服务暂时响应异常，本次对话处理未完成。{prefix}您的输入已保存，可直接点击下方「重新发送」重试。",
+        "对话服务暂时不可用",
+    )
+
+
+def _sync_ai_health_from_run(conn, status: str, response: dict, health_detail: str | None = None) -> None:
+    state: str | None = None
+    detail: str | None = None
+    if status == "completed" and response.get("status") in {"answered", "pending_confirmation", "needs_details"}:
+        state = "available"
+        detail = "对话模型响应正常"
+    elif status == "failed":
+        code = str(response.get("error_code") or "")
+        if code in {"MODEL_FAILED", "DSH_UNAVAILABLE", "DSH_TIMEOUT", "DSH_DISCONNECTED", "DSH_CONFIGURATION", "DSH_INVALID_RESPONSE"}:
+            state = "unavailable"
+            detail = health_detail or _describe_run_failure(code, [])[1] or "对话模型响应异常"
+    if not state or not detail:
+        return
+    try:
+        conn.execute(
+            "INSERT INTO service_health(name,status,detail) VALUES ('ai',?,?) ON CONFLICT(name) DO UPDATE SET status=excluded.status,detail=excluded.detail,checked_at=CURRENT_TIMESTAMP",
+            (state, detail),
+        )
+    except Exception:
+        pass
+
+
+def finish(conn, run: dict, response: dict, *, health_detail: str | None = None) -> dict:
     conn.execute("BEGIN IMMEDIATE")
     try:
         live = conn.execute("SELECT * FROM chat_runs WHERE id=?", (run["id"],)).fetchone()
@@ -578,6 +673,7 @@ def finish(conn, run: dict, response: dict) -> dict:
         chat._assistant_message(conn, run["conversation_id"], request["message_id"], response)
         error = (response.get("error_code") or response.get("reply")) if status == "failed" else None
         conn.execute("UPDATE chat_runs SET status=?,result_json=?,callback_hash=NULL,error=?,completed_at=CURRENT_TIMESTAMP WHERE id=?", (status, chat.json_text(response), error, run["id"]))
+        _sync_ai_health_from_run(conn, status, response, health_detail)
         event(conn, run["conversation_id"], "run", {"run_id": run["id"], "status": status})
         conn.commit()
         return response
@@ -592,22 +688,81 @@ def cancel_run(conn, run_id: str) -> dict:
         row = conn.execute("SELECT * FROM chat_runs WHERE id=?", (run_id,)).fetchone()
         if not row:
             raise ValueError("运行不存在")
-        if row["status"] in {"queued", "running"}:
-            conn.execute("UPDATE chat_runs SET cancel_requested=1,status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END WHERE id=?", (run_id,))
+        if row["status"] == "running":
+            conn.execute("UPDATE chat_runs SET cancel_requested=1 WHERE id=?", (run_id,))
             for task in conn.execute("SELECT * FROM chat_tasks WHERE message_id=? AND status='pending_confirmation'", (row["message_id"],)).fetchall():
                 chat.cancel_task(conn, task["id"], expected_plan_hash=task["plan_hash"])
-            event(conn, row["conversation_id"], "run", {"run_id": run_id, "status": "cancelling" if row["status"] == "running" else "cancelled"})
+            event(conn, row["conversation_id"], "run", {"run_id": run_id, "status": "cancelling"})
+            conn.commit()
+            return {"run_id": run_id, "status": "cancelling"}
+        if row["status"] == "queued":
+            for task in conn.execute("SELECT * FROM chat_tasks WHERE message_id=? AND status IN ('pending_confirmation','awaiting_details')", (row["message_id"],)).fetchall():
+                if task["status"] == "pending_confirmation":
+                    chat.cancel_task(conn, task["id"], expected_plan_hash=task["plan_hash"])
+                else:
+                    conn.execute("UPDATE chat_tasks SET status='expired',updated_at=CURRENT_TIMESTAMP WHERE id=?", (task["id"],))
+                    chat._record_task_event(conn, task["id"], task["status"], "expired", "run_cancelled")
+            response = {"status": "cancelled", "run_id": run_id, "reply": "该运行已取消。已确认的业务记录保留，未确认的计划不执行。"}
+            request = json.loads(row["request_json"])
+            chat._assistant_message(conn, row["conversation_id"], request["message_id"], response)
+            conn.execute(
+                "UPDATE chat_runs SET cancel_requested=1,status='cancelled',result_json=?,callback_hash=NULL,completed_at=CURRENT_TIMESTAMP WHERE id=?",
+                (chat.json_text(response), run_id),
+            )
+            conn.execute("UPDATE chat_conversations SET version=version+1,updated_at=CURRENT_TIMESTAMP WHERE id=?", (row["conversation_id"],))
+            event(conn, row["conversation_id"], "run", {"run_id": run_id, "status": "cancelled"})
+            conn.commit()
+            return {"run_id": run_id, "status": "cancelled"}
         conn.commit()
-        return {"run_id": run_id, "status": "cancelling" if row["status"] == "running" else row["status"] if row["status"] != "queued" else "cancelled"}
+        return {"run_id": run_id, "status": row["status"]}
     except Exception:
         conn.rollback()
         raise
+
+
+def retry_run(conn, run_id: str, actor: str, device_id: str) -> dict:
+    row = conn.execute("SELECT * FROM chat_runs WHERE id=?", (run_id,)).fetchone()
+    if not row:
+        raise ValueError("运行不存在")
+    chat.authorize(conn, row["conversation_id"], "", device_id)
+    if row["status"] not in {"failed", "cancelled"}:
+        raise stock.Conflict("当前运行未处于失败或已取消状态，无需重发")
+    if conn.execute(
+        "SELECT 1 FROM chat_runs WHERE conversation_id=? AND status IN ('queued','running')",
+        (row["conversation_id"],),
+    ).fetchone():
+        raise stock.Conflict("当前对话已有正在处理的请求，请等待其完成后再试")
+    old_req = json.loads(row["request_json"] or "{}")
+    task_id = old_req.get("task_id")
+    plan_hash = old_req.get("plan_hash")
+    if task_id:
+        live_task = conn.execute(
+            "SELECT status,plan_hash FROM chat_tasks WHERE id=? AND conversation_id=?",
+            (task_id, row["conversation_id"]),
+        ).fetchone()
+        if (
+            not live_task
+            or live_task["status"] not in {"pending_confirmation", "awaiting_details"}
+            or (plan_hash and live_task["plan_hash"] != plan_hash)
+        ):
+            task_id = None
+            plan_hash = None
+    else:
+        plan_hash = None
+    request = chat.ChatMessageRequest(
+        message_id=uuid.uuid4().hex,
+        text=str(old_req.get("text") or ""),
+        attachments=list(old_req.get("attachments") or []),
+        task_id=task_id,
+        plan_hash=plan_hash,
+    )
+    return enqueue(conn, row["conversation_id"], request, actor or row["actor"] or "", device_id)
 
 
 def recover(conn) -> None:
     """Keep queued inputs; mark interrupted runs visible, without replaying them."""
     rows = conn.execute("SELECT * FROM chat_runs WHERE status='running'").fetchall()
     for row in rows:
-        finish(conn, dict(row), {"status": "failed", "reply": "服务器重新启动前的运行已中断，消息和任务仍保留。请查看现有结果后发送继续说明。"})
+        finish(conn, dict(row), {"status": "failed", "reply": "服务器重启导致本次处理中断，您的消息和任务已保留，可直接点击下方「重新发送」重试。", "error_detail": "服务器重启导致运行中断"})
     conn.execute("UPDATE analysis_jobs SET status='interrupted',result_json=? WHERE status='running'", (chat.json_text({"status": "interrupted", "reply": "分析因服务器重新启动而中断，请发送新的分析请求。"}),))
     conn.commit()

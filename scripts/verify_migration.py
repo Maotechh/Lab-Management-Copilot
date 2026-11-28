@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from backup_database import backup, verify_restore
@@ -13,7 +14,7 @@ from restore_database import restore
 def verify(source: Path, directory: Path) -> dict:
     snapshot = backup(source, directory / "snapshots")
     candidate = directory / "migration-test.db"
-    with sqlite3.connect(snapshot) as old, sqlite3.connect(candidate) as new:
+    with closing(sqlite3.connect(snapshot)) as old, closing(sqlite3.connect(candidate)) as new:
         old.backup(new)
     report = migrate(candidate)
     for version in (1, 2, 3):
@@ -22,7 +23,7 @@ def verify(source: Path, directory: Path) -> dict:
             verify_restore(before)
     restored = directory / "restored-test.db"
     restore(snapshot, restored)
-    with sqlite3.connect(snapshot) as old, sqlite3.connect(restored) as new:
+    with closing(sqlite3.connect(snapshot)) as old, closing(sqlite3.connect(restored)) as new:
         if list(old.iterdump()) != list(new.iterdump()):
             raise RuntimeError("Restored data differs from the release snapshot")
     report["restore"] = "verified, all SQL records identical"
