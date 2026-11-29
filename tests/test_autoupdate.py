@@ -196,9 +196,22 @@ def test_publish_script_creates_idempotent_annotated_authorization(tmp_path):
     environment = dict(os.environ, DEPLOY_COMMIT=commit, DEPLOY_BRANCH='codex/dsh-lab-delivery',
                        DEPLOY_REPOSITORY='Maotechh/Lab-Management-Copilot',
                        DEPLOY_RUN_URL='https://github.com/Maotechh/Lab-Management-Copilot/actions/runs/123')
+    import shutil
+    import sys
+    bash_bin = 'bash'
+    found_git = shutil.which('git')
+    if os.name == 'nt' and found_git:
+        git_bash = Path(found_git).resolve().parents[1] / 'bin/bash.exe'
+        if git_bash.exists():
+            bash_bin = str(git_bash)
+        shim_dir = tmp_path / 'bin'
+        shim_dir.mkdir(exist_ok=True)
+        py_exe = Path(sys.executable).as_posix()
+        (shim_dir / 'python3').write_text(f'#!/usr/bin/env bash\nexec "{py_exe}" "$@"\n', encoding='utf-8', newline='\n')
+        environment['PATH'] = str(shim_dir) + os.pathsep + environment.get('PATH', '')
     script = Path(__file__).resolve().parents[1] / 'deploy/publish-ci-release.sh'
     for _ in range(2):
-        auto.run(['bash', str(script)], cwd=checkout, env=environment)
+        auto.run([bash_bin, str(script)], cwd=checkout, env=environment)
     reference = f'refs/tags/lab-ci/{commit}'
     assert auto.run(['git', '--git-dir', str(origin), 'cat-file', '-t', reference], capture=True) == 'tag'
     metadata = json.loads(auto.run(['git', '--git-dir', str(origin), 'for-each-ref',

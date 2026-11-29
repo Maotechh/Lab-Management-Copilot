@@ -16,14 +16,15 @@ os.environ["GENAI_FALLBACK_MODELS"] = ""
 os.environ["GENAI_REQUIRED"] = "0"
 os.environ["CONSUMABLE_AUTO_SEED"] = "0"
 
-from openpyxl import Workbook
+from openpyxl import Workbook  # noqa: E402
 
-from consumable_assistant import ledger as stock
-from consumable_assistant import workflows as flow
-from consumable_assistant.database import connect, init_db
-from consumable_assistant.importer import import_all_sources
-from consumable_assistant.server import dispatch
-from consumable_assistant.services import (
+from consumable_assistant import ledger as stock  # noqa: E402
+from consumable_assistant import workflows as flow  # noqa: E402
+from consumable_assistant.database import SCHEMA_VERSION, connect, init_db  # noqa: E402
+from consumable_assistant.importer import import_all_sources  # noqa: E402
+from consumable_assistant.migrations import OBSOLETE_TABLES  # noqa: E402
+from consumable_assistant.server import dispatch  # noqa: E402
+from consumable_assistant.services import (  # noqa: E402
     get_stats,
     parse_transaction_preview,
     search_items,
@@ -47,6 +48,13 @@ def main():
         contextlib.closing(connect(Path(directory) / "test.db")) as conn,
     ):
         init_db(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        for legacy_table in OBSOLETE_TABLES:
+            assert not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (legacy_table,),
+            ).fetchone(), legacy_table
+
         summary = import_all_sources(conn)
         stock.initialize_balances(conn)
         assert summary["total_imported_rows"] >= 1000
@@ -65,7 +73,7 @@ def main():
             table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in (
                 "inventory_items",
-                "inventory_transactions",
+                "stock_events",
                 "source_rows",
             )
         }
@@ -121,12 +129,17 @@ def main():
         )
         assert stock.view(conn, item["id"])["ready"] == "103"
         assert (
-            conn.execute("SELECT COUNT(*) FROM inventory_transactions").fetchone()[0]
-            == before["inventory_transactions"]
+            conn.execute("SELECT COUNT(*) FROM source_rows").fetchone()[0]
+            == before["source_rows"] + 1
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM stock_events").fetchone()[0]
+            > before["stock_events"]
         )
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         print(
-            "Smoke test passed: original imports, intent, upload preview, loan lifecycle, inverse undo and history preservation"
+            "Smoke test passed: v20 single-ledger schema, original imports, intent, upload preview, loan lifecycle, inverse undo and integrity checks"
         )
 
 

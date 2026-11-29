@@ -11,6 +11,15 @@ from typing import Any
 from .normalization import normalize_text
 
 STATES = ("ready", "cleaning", "repair", "quarantine")
+UNDOABLE_ACTIONS = (
+    "inbound",
+    "consume",
+    "threshold",
+    "adjust",
+    "count",
+    "state",
+    "borrow",
+)
 DefaultContext.prec = 50
 getcontext().prec = 50
 
@@ -54,54 +63,33 @@ def moment(value: str) -> str:
         raise ValueError("请填写有效的日期时间及其时区") from exc
 
 
-def ensure_balance(conn: sqlite3.Connection, item_id: int) -> dict:
-    item = conn.execute(
-        "SELECT * FROM inventory_items WHERE id=?", (item_id,)
+def _normalize_item_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = dict(row)
+    item_id = int(data["id"])
+    data["id"] = item_id
+    data["item_id"] = item_id
+    data["active"] = int(data.get("active", 1))
+    data["version"] = int(data.get("version", 1))
+    data["conversions"] = str(data.get("conversions") or "{}")
+    data["usage_type"] = str(data.get("usage_type") or "unclassified")
+    for state in STATES:
+        data[state] = text(data.get(state, "0"))
+    data["threshold_text"] = text(data.get("threshold", "0"))
+    return data
+
+
+def ensure_balance(conn: sqlite3.Connection, item_id: int) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM inventory_items WHERE id=?", (int(item_id),)
     ).fetchone()
-    if not item:
+    if not row:
         raise ValueError("耗材不存在")
-    balance = conn.execute(
-        "SELECT * FROM stock_balances WHERE item_id=?", (item_id,)
-    ).fetchone()
-    if not balance:
-        old = number(item["quantity"])
-        legacy = conn.execute(
-            "SELECT COUNT(*) FROM inventory_transactions WHERE item_id=? AND action IN ('borrow','return')",
-            (item_id,),
-        ).fetchone()[0]
-        reason = (
-            "原始数量为负数，请实物清点"
-            if old < 0
-            else ("历史借还需要核对" if legacy else None)
-        )
-        conn.execute(
-            "INSERT INTO stock_balances(item_id,ready,quarantine,review_reason,original_quantity) VALUES (?,?,?,?,?)",
-            (
-                item_id,
-                text(max(old, 0)) if not reason else "0",
-                text(max(old, 0)) if reason else "0",
-                reason,
-                str(item["quantity"]),
-            ),
-        )
-        balance = conn.execute(
-            "SELECT * FROM stock_balances WHERE item_id=?", (item_id,)
-        ).fetchone()
-    return {**dict(item), **dict(balance)}
+    return _normalize_item_row(row)
 
 
 def initialize_balances(conn: sqlite3.Connection) -> None:
-    for row in conn.execute("SELECT id FROM inventory_items").fetchall():
-        ensure_balance(conn, row["id"])
-    for row in conn.execute(
-        "SELECT t.id,i.item_name,i.spec,i.unit,i.lab,i.location_code,i.category FROM inventory_transactions t JOIN inventory_items i ON i.id=t.item_id LEFT JOIN legacy_snapshots s ON s.transaction_id=t.id WHERE s.transaction_id IS NULL"
-    ).fetchall():
-        snapshot = dict(row)
-        conn.execute(
-            "INSERT INTO legacy_snapshots VALUES (?,?)",
-            (snapshot.pop("id"), json.dumps(snapshot, ensure_ascii=False)),
-        )
-    conn.commit()
+    """Compatibility no-op: Schema v20 stores exact Decimal state balances directly on inventory_items."""
+    return None
 
 
 def _reserved_from_rows(
@@ -112,7 +100,6 @@ def _reserved_from_rows(
     if not rows:
         return Decimal(0)
     if start is None:
-        # Without a selected time, keep all promised stock unavailable for ad-hoc use.
         return sum((number(row["quantity"]) for row in rows), Decimal(0))
     changes = []
     consumed = Decimal(0)
@@ -139,26 +126,34 @@ def reserved(
     end: str | None = None,
     exclude: int = 0,
 ) -> Decimal:
-    query = """SELECT r.quantity,r.action,s.starts_at,s.ends_at FROM reservations r JOIN schedules s ON s.id=r.schedule_id
-               WHERE r.item_id=? AND s.status='reserved' AND s.id!=?"""
+    query = """
+        SELECT r.quantity, r.action, s.starts_at, s.ends_at
+        FROM reservations r
+        JOIN schedules s ON s.id = r.schedule_id
+        WHERE r.item_id = ? AND s.status = 'reserved' AND s.id != ?
+    """
     rows = conn.execute(query, (item_id, exclude)).fetchall()
     return _reserved_from_rows(rows, start, end)
 
 
-def _build_view_dict(item: dict, borrowed: Decimal, held: Decimal) -> dict:
-    ready = number(item["ready"])
+def _build_view_dict(item: dict[str, Any], borrowed: Decimal, held: Decimal) -> dict[str, Any]:
+    normalized = _normalize_item_row(item)
+    ready = number(normalized["ready"])
+    threshold_dec = number(normalized["threshold_text"])
     return {
-        **item,
+        **normalized,
         "quantity": float(ready),
         "quantity_text": text(ready),
         "ready_quantity": text(ready),
+        "threshold": float(threshold_dec),
+        "threshold_text": text(threshold_dec),
         "borrowed_quantity": text(borrowed),
         "reserved_quantity": text(held),
-        "available_quantity": text(max(ready - held, 0)),
+        "available_quantity": text(max(ready - held, Decimal(0))),
         "owned_quantity": text(
-            sum((number(item[state]) for state in STATES), borrowed)
+            sum((number(normalized[state]) for state in STATES), borrowed)
         ),
-        "unit_conversions": json.loads(item["conversions"]),
+        "unit_conversions": json.loads(normalized["conversions"]),
     }
 
 
@@ -167,18 +162,18 @@ def view(
     item_id: int,
     start: str | None = None,
     end: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     item = ensure_balance(conn, item_id)
     borrowed = sum(
         (
             number(row[0])
             for row in conn.execute(
-                "SELECT outstanding FROM loans WHERE item_id=?", (item_id,)
+                "SELECT outstanding FROM loans WHERE item_id=?", (item["id"],)
             )
         ),
         Decimal(0),
     )
-    held = reserved(conn, item_id, start, end)
+    held = reserved(conn, item["id"], start, end)
     return _build_view_dict(item, borrowed, held)
 
 
@@ -187,7 +182,7 @@ def views(
     items_or_ids: Any = None,
     start: str | None = None,
     end: str | None = None,
-) -> dict[int, dict]:
+) -> dict[int, dict[str, Any]]:
     if items_or_ids is None:
         items_map = {
             int(row["id"]): dict(row)
@@ -197,10 +192,13 @@ def views(
         seq = list(items_or_ids)
         if not seq:
             return {}
-        if isinstance(seq[0], dict):
+        if isinstance(seq[0], dict) and "ready" in seq[0] and "conversions" in seq[0]:
             items_map = {int(row["id"]): dict(row) for row in seq}
         else:
-            ids = [int(item_id) for item_id in seq]
+            ids = [
+                int(entry["id"]) if isinstance(entry, dict) else int(entry)
+                for entry in seq
+            ]
             if len(ids) <= 900:
                 placeholders = ",".join("?" for _ in ids)
                 items_map = {
@@ -219,36 +217,35 @@ def views(
                 }
     if not items_map:
         return {}
-    balances_map = {
-        int(row["item_id"]): dict(row)
-        for row in conn.execute("SELECT * FROM stock_balances").fetchall()
-    }
+
     loans_by_item: dict[int, Decimal] = {}
     for row in conn.execute("SELECT item_id, outstanding FROM loans").fetchall():
-        item_id = int(row["item_id"])
-        loans_by_item[item_id] = loans_by_item.get(item_id, Decimal(0)) + number(row["outstanding"])
+        iid = int(row["item_id"])
+        loans_by_item[iid] = loans_by_item.get(iid, Decimal(0)) + number(row["outstanding"])
+
     res_by_item: dict[int, list[sqlite3.Row]] = {}
     for row in conn.execute(
-        "SELECT r.item_id,r.quantity,r.action,s.starts_at,s.ends_at FROM reservations r JOIN schedules s ON s.id=r.schedule_id WHERE s.status='reserved'"
+        """
+        SELECT r.item_id, r.quantity, r.action, s.starts_at, s.ends_at
+        FROM reservations r
+        JOIN schedules s ON s.id = r.schedule_id
+        WHERE s.status = 'reserved'
+        """
     ).fetchall():
         res_by_item.setdefault(int(row["item_id"]), []).append(row)
-    result: dict[int, dict] = {}
-    for item_id, item_row in items_map.items():
-        balance_row = balances_map.get(item_id)
-        if balance_row is None:
-            merged = ensure_balance(conn, item_id)
-        else:
-            merged = {**item_row, **balance_row}
-        borrowed = loans_by_item.get(item_id, Decimal(0))
-        held = _reserved_from_rows(res_by_item.get(item_id, ()), start, end)
-        result[item_id] = _build_view_dict(merged, borrowed, held)
+
+    result: dict[int, dict[str, Any]] = {}
+    for iid, item_row in items_map.items():
+        borrowed = loans_by_item.get(iid, Decimal(0))
+        held = _reserved_from_rows(res_by_item.get(iid, ()), start, end)
+        result[iid] = _build_view_dict(item_row, borrowed, held)
     return result
 
 
-def convert(item: dict, quantity: Any, unit: str | None) -> Decimal:
+def convert(item: dict[str, Any], quantity: Any, unit: str | None) -> Decimal:
     amount = number(quantity)
     if unit and normalize_text(unit) != normalize_text(item.get("unit")):
-        conversions = json.loads(item["conversions"])
+        conversions = json.loads(item.get("conversions") or "{}")
         factor = conversions.get(unit)
         if factor is None:
             raise ValueError(
@@ -260,28 +257,40 @@ def convert(item: dict, quantity: Any, unit: str | None) -> Decimal:
 
 def alerts_changed(conn: sqlite3.Connection, item_id: int) -> None:
     item = ensure_balance(conn, item_id)
+    threshold_dec = number(item["threshold"])
     low = int(
-        item["active"]
-        and number(item["threshold"]) > 0
-        and number(item["ready"]) - reserved(conn, item_id) < number(item["threshold"])
+        bool(item["active"])
+        and threshold_dec > 0
+        and number(item["ready"]) - reserved(conn, item_id) < threshold_dec
     )
     previous = conn.execute(
         "SELECT * FROM alert_states WHERE item_id=?", (item_id,)
     ).fetchone()
     if previous and previous["is_low"] == low:
         return
-    event = conn.execute(
-        "INSERT INTO notification_events(item_id,kind) VALUES (?,?)",
+    ev_id = conn.execute(
+        "INSERT INTO notification_events(item_id, kind) VALUES (?, ?)",
         (item_id, "low_stock" if low else "stock_updated"),
     ).lastrowid
     conn.execute(
-        "INSERT INTO alert_states(item_id,is_low,event_id) VALUES (?,?,?) ON CONFLICT(item_id) DO UPDATE SET is_low=excluded.is_low,event_id=excluded.event_id,acknowledged=0,snooze_until=NULL",
-        (item_id, low, event),
+        """
+        INSERT INTO alert_states(item_id, is_low, event_id)
+        VALUES (?, ?, ?)
+        ON CONFLICT(item_id) DO UPDATE SET
+            is_low = excluded.is_low,
+            event_id = excluded.event_id,
+            acknowledged = 0,
+            snooze_until = NULL
+        """,
+        (item_id, low, ev_id),
     )
     if low:
         conn.execute(
-            "INSERT OR IGNORE INTO push_deliveries(event_id,subscription_id) SELECT ?,id FROM push_subscriptions WHERE active=1",
-            (event,),
+            """
+            INSERT OR IGNORE INTO push_deliveries(event_id, subscription_id)
+            SELECT ?, id FROM push_subscriptions WHERE active = 1
+            """,
+            (ev_id,),
         )
 
 
@@ -289,25 +298,31 @@ def event(
     conn: sqlite3.Connection,
     item_id: int,
     action: str,
-    changes: dict,
+    changes: dict[str, Any],
     actor: str,
     note: str = "",
     related_id: int | None = None,
 ) -> int:
-    snapshot = dict(
-        conn.execute(
-            "SELECT item_name,spec,unit,lab,location_code,category FROM inventory_items WHERE id=?",
-            (item_id,),
-        ).fetchone()
-    )
-    snapshot["quantity_after"] = ensure_balance(conn, item_id)["ready"]
+    current = ensure_balance(conn, item_id)
+    snapshot = {
+        "item_name": current["item_name"],
+        "spec": current.get("spec"),
+        "unit": current.get("unit"),
+        "lab": current.get("lab"),
+        "location_code": current.get("location_code"),
+        "category": current.get("category"),
+        "quantity_after": current["ready"],
+    }
     return int(
         conn.execute(
-            "INSERT INTO stock_events(item_id,action,changes,snapshot,note,actor,related_id) VALUES (?,?,?,?,?,?,?)",
+            """
+            INSERT INTO stock_events(item_id, action, changes, snapshot, note, actor, related_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
             (
                 item_id,
                 action,
-                json.dumps(changes),
+                json.dumps(changes, ensure_ascii=False),
                 json.dumps(snapshot, ensure_ascii=False),
                 note,
                 actor,
@@ -318,26 +333,28 @@ def event(
 
 
 def update_states(
-    conn: sqlite3.Connection, item: dict, changes: dict[str, Any]
+    conn: sqlite3.Connection, item: dict[str, Any], changes: dict[str, Any]
 ) -> None:
     values = {
         state: number(item[state]) + number(changes.get(state, 0)) for state in STATES
     }
     if any(value < 0 for value in values.values()):
         raise ValueError("库存数量不足或状态数量不一致")
+    item_id = int(item["id"])
     conn.execute(
-        "UPDATE stock_balances SET ready=?,cleaning=?,repair=?,quarantine=?,version=version+1 WHERE item_id=?",
-        (*[text(values[state]) for state in STATES], item["item_id"]),
+        """
+        UPDATE inventory_items
+        SET ready = ?, cleaning = ?, repair = ?, quarantine = ?,
+            version = version + 1, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (*[text(values[state]) for state in STATES], item_id),
     )
-    conn.execute(
-        "UPDATE inventory_items SET quantity=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-        (float(values["ready"]), item["item_id"]),
-    )
-    alerts_changed(conn, item["item_id"])
+    alerts_changed(conn, item_id)
 
 
-def check_version(item: dict, expected: Any) -> None:
-    if expected is None or int(expected) != item["version"]:
+def check_version(item: dict[str, Any], expected: Any) -> None:
+    if expected is None or int(expected) != int(item["version"]):
         raise Conflict("库存已经变化，请刷新预览后重新确认")
 
 
@@ -346,9 +363,9 @@ def write(
     request_id: str,
     actor: str,
     device_id: str,
-    payload: dict,
-    fn: Callable[[], dict],
-) -> dict:
+    payload: dict[str, Any],
+    fn: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         result = write_in_transaction(
@@ -366,9 +383,9 @@ def write_in_transaction(
     request_id: str,
     actor: str,
     device_id: str,
-    payload: dict,
-    fn: Callable[[], dict],
-) -> dict:
+    payload: dict[str, Any],
+    fn: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
     if (
         not request_id
         or len(request_id) > 100
@@ -390,14 +407,17 @@ def write_in_transaction(
         ):
             raise Conflict("请求编号已经用于其他操作")
         return json.loads(old["result"])
-    first = conn.execute("SELECT COALESCE(MAX(id),0) FROM stock_events").fetchone()[0]
+    first = conn.execute("SELECT COALESCE(MAX(id), 0) FROM stock_events").fetchone()[0]
     result = fn()
     conn.execute(
-        "UPDATE stock_events SET request_id=?,device_id=? WHERE id>?",
+        "UPDATE stock_events SET request_id=?, device_id=? WHERE id>?",
         (request_id, device_id, first),
     )
     conn.execute(
-        "INSERT INTO operation_requests(request_id,fingerprint,result,actor,device_id) VALUES (?,?,?,?,?)",
+        """
+        INSERT INTO operation_requests(request_id, fingerprint, result, actor, device_id)
+        VALUES (?, ?, ?, ?, ?)
+        """,
         (
             request_id,
             fingerprint,
@@ -410,8 +430,8 @@ def write_in_transaction(
 
 
 def operate(
-    conn: sqlite3.Connection, op: dict, actor: str, checked: bool = False
-) -> dict:
+    conn: sqlite3.Connection, op: dict[str, Any], actor: str, checked: bool = False
+) -> dict[str, Any]:
     item_id = int(required(op, "item_id"))
     item = ensure_balance(conn, item_id)
     if not item["active"]:
@@ -431,14 +451,20 @@ def operate(
     ):
         raise ValueError("请填写有效的非负数量")
     changes: dict[str, Any] = {}
-    related = None
+    related: int | None = None
     note = str(op.get("note") or "")
     if item["review_reason"] and action not in ("count", "threshold"):
         raise ValueError("此物品需要先进行实物清点")
     if action == "consume":
-        available = max(Decimal(0), number(item["ready"]) - reserved(conn, item_id, op.get("reservation_start"), op.get("reservation_end")))
+        available = max(
+            Decimal(0),
+            number(item["ready"])
+            - reserved(conn, item_id, op.get("reservation_start"), op.get("reservation_end")),
+        )
         if quantity > available:
-            raise ValueError(f"库存不足（已扣除预留）：本柜可用 {text(available)}{item['unit']}，还差 {text(quantity - available)}{item['unit']}")
+            raise ValueError(
+                f"库存不足（已扣除预留）：本柜可用 {text(available)}{item['unit']}，还差 {text(quantity - available)}{item['unit']}"
+            )
     if action in ("inbound", "consume", "adjust", "count"):
         delta = (
             quantity
@@ -458,18 +484,18 @@ def operate(
                 text(-number(item["quarantine"])) if item["review_reason"] else "0"
             )
             conn.execute(
-                "UPDATE stock_balances SET review_reason=NULL WHERE item_id=?",
+                "UPDATE inventory_items SET review_reason=NULL WHERE id=?",
                 (item_id,),
             )
             changes["review_reason_before"] = item["review_reason"]
     elif action == "threshold":
         changes = {
-            "threshold_before": str(item["threshold"]),
+            "threshold_before": text(item["threshold"]),
             "threshold_after": text(quantity),
         }
         conn.execute(
             "UPDATE inventory_items SET threshold=? WHERE id=?",
-            (float(quantity), item_id),
+            (text(quantity), item_id),
         )
     elif action == "borrow":
         if quantity > number(item["ready"]) - reserved(
@@ -478,7 +504,13 @@ def operate(
             raise ValueError("可借数量不足，部分库存已预留")
         related = int(
             conn.execute(
-                "INSERT INTO loans(item_id,quantity,outstanding,borrower,purpose,destination,due_at,actor,schedule_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                """
+                INSERT INTO loans(
+                    item_id, quantity, outstanding, borrower, purpose,
+                    destination, due_at, actor, schedule_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 (
                     item_id,
                     text(quantity),
@@ -527,34 +559,47 @@ def operate(
             changes[target] = text(quantity)
     else:
         raise ValueError("不支持的库存动作")
+
     update_states(conn, item, changes)
     event_id = event(conn, item_id, action, changes, actor, note, related)
     if action in ("count", "adjust"):
         conn.execute(
-            "INSERT INTO stock_counts(item_id,before_quantity,actual_quantity,reason,actor,event_id) VALUES (?,?,?,?,?,?)",
+            """
+            INSERT INTO stock_counts(item_id, before_quantity, actual_quantity, reason, actor, event_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
             (item_id, item["ready"], text(quantity), note, actor, event_id),
         )
+    refreshed = view(conn, item_id)
     return {
         "id": event_id,
         "item_id": item_id,
         "loan_id": related,
         "action": action,
-        "quantity_after": float(ensure_balance(conn, item_id)["ready"]),
-        "quantity_after_text": text(ensure_balance(conn, item_id)["ready"]),
-        "item": view(conn, item_id),
+        "quantity_after": refreshed["quantity"],
+        "quantity_after_text": refreshed["ready_quantity"],
+        "item": refreshed,
     }
 
 
-def undo(conn: sqlite3.Connection, event_id: int, actor: str, version: int, *, later_batch_events=()) -> dict:
+def undo(
+    conn: sqlite3.Connection,
+    event_id: int,
+    actor: str,
+    version: int,
+    *,
+    later_batch_events: Any = (),
+) -> dict[str, Any]:
     old = conn.execute("SELECT * FROM stock_events WHERE id=?", (event_id,)).fetchone()
     if (
         not old
         or old["reversed_by"]
-        or old["action"]
-        not in ("inbound", "consume", "threshold", "adjust", "count", "state", "borrow")
+        or old["legacy_transaction_id"]
+        or old["action"] not in UNDOABLE_ACTIONS
     ):
         raise ValueError("此记录不能直接撤销，请使用对应业务的更正操作")
-    item = ensure_balance(conn, old["item_id"])
+    item_id = int(old["item_id"])
+    item = ensure_balance(conn, item_id)
     check_version(item, version)
     changes = json.loads(old["changes"])
     if old["action"] == "borrow":
@@ -564,20 +609,24 @@ def undo(conn: sqlite3.Connection, event_id: int, actor: str, version: int, *, l
         if loan["outstanding"] != loan["quantity"]:
             raise ValueError("借用已经发生归还或破损处理，不能直接撤销")
         conn.execute("UPDATE loans SET outstanding='0' WHERE id=?", (loan["id"],))
-    if (
-        old["action"] == "inbound"
-        and any(row[0] not in later_batch_events for row in conn.execute(
-            "SELECT id FROM stock_events WHERE item_id=? AND id>? AND action NOT IN ('inbound','threshold','metadata','alert_acknowledge','alert_snooze','alert_remind')",
-            (old["item_id"], event_id),
-        ))
+    if old["action"] == "inbound" and any(
+        row[0] not in later_batch_events
+        for row in conn.execute(
+            """
+            SELECT id FROM stock_events
+            WHERE item_id=? AND id>?
+              AND action NOT IN ('inbound','threshold','metadata','alert_acknowledge','alert_snooze','alert_remind')
+            """,
+            (item_id, event_id),
+        )
     ):
         raise Conflict("入库后已有使用、借还、转移或预留，请通过清点更正")
-    if (
-        old["action"] in ("state", "count", "adjust")
-        and any(row[0] not in later_batch_events for row in conn.execute(
+    if old["action"] in ("state", "count", "adjust") and any(
+        row[0] not in later_batch_events
+        for row in conn.execute(
             "SELECT id FROM stock_events WHERE item_id=? AND id>?",
-            (old["item_id"], event_id),
-        ))
+            (item_id, event_id),
+        )
     ):
         raise Conflict("后续已有相关操作，请通过实物清点或状态转移更正")
     inverse = {
@@ -590,20 +639,18 @@ def undo(conn: sqlite3.Connection, event_id: int, actor: str, version: int, *, l
             raise Conflict("预警数量后来已改变，请重新设置")
         conn.execute(
             "UPDATE inventory_items SET threshold=? WHERE id=?",
-            (float(number(changes["threshold_before"])), old["item_id"]),
+            (text(changes["threshold_before"]), item_id),
         )
-    if number(item["ready"]) + number(inverse.get("ready", 0)) < reserved(
-        conn, old["item_id"]
-    ):
+    if number(item["ready"]) + number(inverse.get("ready", 0)) < reserved(conn, item_id):
         raise ValueError("撤销会影响已预留库存")
     update_states(conn, item, inverse)
     if changes.get("review_reason_before"):
         conn.execute(
-            "UPDATE stock_balances SET review_reason=? WHERE item_id=?",
-            (changes["review_reason_before"], old["item_id"]),
+            "UPDATE inventory_items SET review_reason=? WHERE id=?",
+            (changes["review_reason_before"], item_id),
         )
-    new = event(
-        conn, old["item_id"], "undo", inverse, actor, f"撤销记录 {event_id}", event_id
+    new_id = event(
+        conn, item_id, "undo", inverse, actor, f"撤销记录 {event_id}", event_id
     )
-    conn.execute("UPDATE stock_events SET reversed_by=? WHERE id=?", (new, event_id))
-    return {"ok": True, "id": new, "item": view(conn, old["item_id"])}
+    conn.execute("UPDATE stock_events SET reversed_by=? WHERE id=?", (new_id, event_id))
+    return {"ok": True, "id": new_id, "item": view(conn, item_id)}

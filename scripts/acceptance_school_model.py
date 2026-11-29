@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_PORT = int(os.environ.get('LAB_ACCEPTANCE_PORT', '8001'))
 DSH_HEALTH_URL = os.environ.get('LAB_DSH_URL', 'http://127.0.0.1:8767').rstrip('/') + '/health'
 
-TABLES = ('inventory_items', 'stock_balances', 'stock_events', 'loans', 'schedules',
+TABLES = ('inventory_items', 'stock_events', 'loans', 'schedules',
           'reservations', 'purchase_orders', 'preparations', 'lesson_templates')
 
 
@@ -47,12 +47,11 @@ def fixtures(path):
             name = f'验证{stamp}{operation}{quantity}烧杯'
             with connect(path) as conn:
                 item = flow.create_item(conn, dict(item_name=name, spec='100mL', unit='个', lab='验证实验室', location_code='A1'))
-                conn.execute("UPDATE stock_balances SET ready='100' WHERE item_id=?", (item,))
-                conn.execute('UPDATE inventory_items SET quantity=100 WHERE id=?', (item,))
+                conn.execute("UPDATE inventory_items SET ready='100', quantity=100 WHERE id=?", (item,))
                 if operation == 'return':
                     stock.operate(conn, dict(item_id=item, version=1, action='borrow', quantity='10', borrower='验证教师', purpose='验证实验', destination='验证教室', due_at='2026-12-01T12:00:00+08:00'), 'Fixture')
                 if operation == 'state':
-                    conn.execute("UPDATE stock_balances SET ready='90',cleaning='10' WHERE item_id=?", (item,))
+                    conn.execute("UPDATE inventory_items SET ready='90',cleaning='10' WHERE id=?", (item,))
                 conn.commit()
             reference = f'验证实验室A1的100mL{name}'
             texts = {

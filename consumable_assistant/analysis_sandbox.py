@@ -1,7 +1,10 @@
 """Rootless container execution owned by the separate analysis service."""
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows dev host
+    fcntl = None  # type: ignore[assignment]
 import io
 import json
 import os

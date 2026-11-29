@@ -21,7 +21,7 @@ def queue(conn, device_id: str, delay_seconds: int) -> dict:
     ).fetchall()
     if not subscriptions:
         raise ValueError('The selected device has no active notification subscription')
-    due = (datetime.now(UTC) + timedelta(seconds=delay_seconds)).isoformat()
+    due = (datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=delay_seconds)).isoformat()
     event_id = conn.execute("INSERT INTO notification_events(kind) VALUES ('delivery_test')").lastrowid
     conn.executemany('INSERT INTO push_deliveries(event_id,subscription_id,next_attempt) VALUES (?,?,?)',
                      [(event_id, row['id'], due) for row in subscriptions])

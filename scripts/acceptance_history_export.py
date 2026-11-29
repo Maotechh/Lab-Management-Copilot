@@ -46,8 +46,7 @@ def main():
             item = workflows.create_item(conn, dict(item_name=item_name, spec='分析纯', unit='克',
                                                     lab='导出验证实验室', location_code='E1'))
             items.append(item)
-            conn.execute("UPDATE stock_balances SET ready='1' WHERE item_id=?", (item,))
-            conn.execute('UPDATE inventory_items SET quantity=1 WHERE id=?', (item,))
+            conn.execute("UPDATE inventory_items SET ready='1', quantity=1 WHERE id=?", (item,))
         event = write(items[0], 'consume', '0.1')
         write(items[0], 'inbound', '0.4')
         write(items[0], 'consume', '0.2', author='另一位验证教师')

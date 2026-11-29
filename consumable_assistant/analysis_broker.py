@@ -99,7 +99,10 @@ class Handler(BaseHTTPRequestHandler):
             LOCK.release()
 
 
-class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+_BaseStreamServer = getattr(socketserver, 'UnixStreamServer', socketserver.TCPServer)
+
+
+class Server(socketserver.ThreadingMixIn, _BaseStreamServer):
     daemon_threads = True
 
 

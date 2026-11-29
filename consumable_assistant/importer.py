@@ -4,16 +4,18 @@ import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
+from . import ledger as stock
 from .normalization import (
     clean_cell,
     extract_aliases,
     normalize_text,
-    parse_float,
+    parse_decimal,
     stable_key,
 )
 from .settings import ATTACHMENT_DIR
@@ -23,7 +25,7 @@ from .settings import ATTACHMENT_DIR
 class SourceConfig:
     filename: str
     category: str
-    lab: str | None
+    lab: str
     name_col: str
     location_col: str
     quantity_col: str
@@ -77,7 +79,7 @@ SOURCE_CONFIGS = [
 
 
 def read_inventory_sheet(path: Path) -> pd.DataFrame:
-    """Legacy source importer reads its original first sheet without executing Office."""
+    """Source importer reads its first sheet without executing Office."""
     from .attachments import tables
 
     sheet = tables(path)[0]
@@ -143,8 +145,10 @@ def backfill_duplicate_source_rows(
                 (mapped["row_hash"], mapped["source_file"], mapped["source_row_number"]),
             ).fetchone()
             if legacy_source:
-                conn.execute("UPDATE source_rows SET source_sheet=? WHERE id=?",
-                             (source_sheet, legacy_source["id"]))
+                conn.execute(
+                    "UPDATE source_rows SET source_sheet=? WHERE id=?",
+                    (source_sheet, legacy_source["id"]),
+                )
                 continue
             conn.execute(
                 "INSERT INTO source_rows(row_hash,source_file,source_sheet,source_row_number,"
@@ -290,8 +294,9 @@ def map_source_row(
         return None
     location = clean_cell(row.get(config.location_col))
     lab = clean_cell(row.get(config.lab_col)) if config.lab_col else config.lab
-    quantity = parse_float(row.get(config.quantity_col)) or 0.0
-    threshold = parse_float(row.get(config.threshold_col))
+    quantity = parse_decimal(row.get(config.quantity_col)) or Decimal(0)
+    threshold = parse_decimal(row.get(config.threshold_col))
+    unit = clean_cell(row.get(config.unit_col)) or "个"
     mapped = {
         "source_file": source_file,
         "source_sheet": source_sheet,
@@ -303,9 +308,9 @@ def map_source_row(
         "normalized_name": normalize_text(item_name),
         "spec": clean_cell(row.get(config.spec_col)) if config.spec_col else None,
         "brand": clean_cell(row.get(config.brand_col)) if config.brand_col else None,
-        "quantity": float(quantity),
-        "unit": clean_cell(row.get(config.unit_col)),
-        "threshold": float(threshold) if threshold is not None else 0.0,
+        "quantity": stock.text(quantity),
+        "unit": unit,
+        "threshold": stock.text(threshold) if threshold is not None else "0",
         "remark": clean_cell(row.get(config.remark_col)) if config.remark_col else None,
         "raw": {
             str(key): clean_cell(value)
@@ -360,52 +365,74 @@ def source_row_by_hash(conn: sqlite3.Connection, row_hash: str):
 def upsert_inventory_item(
     conn: sqlite3.Connection, mapped: dict[str, Any]
 ) -> tuple[int, bool]:
+    qty = stock.number(mapped["quantity"])
+    threshold_in = stock.number(mapped["threshold"] or "0")
     existing = conn.execute(
-        "SELECT id, quantity, threshold, remark FROM inventory_items WHERE item_key = ?",
+        "SELECT id, ready, threshold, remark, original_quantity, review_reason FROM inventory_items WHERE item_key = ?",
         (mapped["item_key"],),
     ).fetchone()
     if existing:
         item_id = int(existing["id"])
-        threshold = max(
-            float(existing["threshold"] or 0), float(mapped["threshold"] or 0)
-        )
+        threshold_val = max(stock.number(existing["threshold"] or "0"), threshold_in)
         remark = existing["remark"] or mapped["remark"]
+        raw_total = stock.number(existing["original_quantity"] or existing["ready"]) + qty
+        review_reason = existing["review_reason"] or (
+            "原始数量为负数，请实物清点" if raw_total < 0 else None
+        )
+        new_ready = "0" if review_reason else stock.text(max(stock.number(existing["ready"]) + qty, Decimal(0)))
         conn.execute(
             """
             UPDATE inventory_items
-            SET quantity = quantity + ?, threshold = ?, remark = ?,
-                source_count = source_count + 1, updated_at = CURRENT_TIMESTAMP
+            SET ready = ?, threshold = ?, original_quantity = ?, review_reason = ?,
+                remark = ?, source_count = source_count + 1, updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
             """,
-            (mapped["quantity"], threshold, remark, item_id),
+            (
+                new_ready,
+                stock.text(threshold_val),
+                stock.text(raw_total),
+                review_reason,
+                remark,
+                item_id,
+            ),
         )
         add_aliases(conn, item_id, mapped["item_name"])
+        stock.alerts_changed(conn, item_id)
         return item_id, False
-    item_id = conn.execute(
-        """
-        INSERT INTO inventory_items(
-            item_key, category, lab, location_code, item_name, normalized_name,
-            spec, brand, unit, quantity, threshold, remark, source_count
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-        """,
-        (
-            mapped["item_key"],
-            mapped["category"],
-            mapped["lab"],
-            mapped["location_code"],
-            mapped["item_name"],
-            mapped["normalized_name"],
-            mapped["spec"],
-            mapped["brand"],
-            mapped["unit"],
-            mapped["quantity"],
-            mapped["threshold"] or 0.0,
-            mapped["remark"],
-        ),
-    ).lastrowid
-    add_aliases(conn, int(item_id), mapped["item_name"])
-    return int(item_id), True
+
+    review_reason = "原始数量为负数，请实物清点" if qty < 0 else None
+    ready_text = "0" if review_reason else stock.text(max(qty, Decimal(0)))
+    item_id = int(
+        conn.execute(
+            """
+            INSERT INTO inventory_items(
+                item_key, category, lab, location_code, item_name, normalized_name,
+                spec, brand, unit, ready, threshold, original_quantity, review_reason,
+                remark, source_count
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (
+                mapped["item_key"],
+                mapped["category"],
+                mapped["lab"],
+                mapped["location_code"],
+                mapped["item_name"],
+                mapped["normalized_name"],
+                mapped["spec"],
+                mapped["brand"],
+                mapped["unit"],
+                ready_text,
+                stock.text(threshold_in),
+                stock.text(qty),
+                review_reason,
+                mapped["remark"],
+            ),
+        ).lastrowid
+    )
+    add_aliases(conn, item_id, mapped["item_name"])
+    stock.alerts_changed(conn, item_id)
+    return item_id, True
 
 
 def add_aliases(conn: sqlite3.Connection, item_id: int, name: str) -> None:
@@ -422,29 +449,30 @@ def add_aliases(conn: sqlite3.Connection, item_id: int, name: str) -> None:
 def insert_import_transaction(
     conn: sqlite3.Connection, item_id: int, mapped: dict[str, Any]
 ) -> None:
-    item = conn.execute(
-        "SELECT quantity, unit FROM inventory_items WHERE id = ?", (item_id,)
-    ).fetchone()
-    quantity_after = float(item["quantity"])
-    quantity_before = quantity_after - float(mapped["quantity"])
+    item = stock.ensure_balance(conn, item_id)
+    qty_after = stock.number(item["ready"])
+    qty_delta = stock.number(mapped["quantity"])
+    qty_before = max(qty_after - qty_delta, Decimal(0))
+    snapshot = {
+        "item_name": item["item_name"],
+        "spec": item.get("spec"),
+        "unit": item.get("unit"),
+        "lab": item.get("lab"),
+        "location_code": item.get("location_code"),
+        "category": item.get("category"),
+        "quantity_before": stock.text(qty_before),
+        "quantity_after": stock.text(qty_after),
+        "source_ref": f"{mapped['source_file']}:{mapped['source_row_number']}",
+    }
     conn.execute(
         """
-        INSERT INTO inventory_transactions(
-            item_id, action, delta_quantity, quantity_before, quantity_after,
-            threshold_before, threshold_after, unit, note, actor, source_type, source_ref
-        )
-        VALUES (?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?)
+        INSERT INTO stock_events(item_id, action, changes, snapshot, note, actor)
+        VALUES (?, 'import', ?, ?, ?, 'system')
         """,
         (
             item_id,
-            mapped["quantity"],
-            quantity_before,
-            quantity_after,
-            None,
-            None,
-            mapped["unit"],
+            json.dumps({"ready": mapped["quantity"]}, ensure_ascii=False),
+            json.dumps(snapshot, ensure_ascii=False),
             f"初始导入：{mapped['source_file']} 第 {mapped['source_row_number']} 行",
-            "system",
-            f"{mapped['source_file']}:{mapped['source_row_number']}",
         ),
     )

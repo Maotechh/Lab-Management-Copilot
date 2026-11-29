@@ -94,7 +94,12 @@ def test_volatile_profile_contains_no_persistent_state(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match='relay credential'):
         prepare(release, home)
     monkeypatch.setenv('LAB_DSH_RELAY_TOKEN', 'synthetic-relay-token')
-    prepare(release, home)
+    try:
+        prepare(release, home)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows symlink privilege unavailable')
+        raise
     prepare(release, home)
     profile = home / 'profiles/lab'
     assert (profile / 'node_modules').resolve() == release / 'runtime/dsh/node_modules'
@@ -118,7 +123,12 @@ def test_volatile_profile_contains_no_persistent_state(tmp_path, monkeypatch):
 
 
 def test_release_rejects_absolute_or_external_dependency_links(tmp_path):
-    (tmp_path / 'package').symlink_to('/etc/passwd')
+    try:
+        (tmp_path / 'package').symlink_to('/etc/passwd')
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows symlink privilege unavailable')
+        raise
     with pytest.raises(ValueError, match='outside'):
         describe(tmp_path / 'package', tmp_path)
     (tmp_path / 'package').unlink()

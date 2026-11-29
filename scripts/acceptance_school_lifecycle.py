@@ -38,10 +38,10 @@ SCENARIOS = (
     'location_details', 'archive_location', 'create_item', 'template', 'mixed',
 )
 TABLES = (
-    'inventory_items', 'item_aliases', 'inventory_transactions',
-    'stock_balances', 'stock_events', 'stock_counts', 'loans', 'schedules',
-    'reservations', 'purchase_orders', 'preparations', 'preparation_revisions',
-    'preparation_schedules', 'preparation_purchases', 'lesson_templates',
+    'inventory_items', 'item_aliases',
+    'stock_events', 'stock_counts', 'loans', 'schedules',
+    'reservations', 'purchase_orders', 'purchase_receipts', 'preparations', 'preparation_revisions',
+    'preparation_schedules', 'lesson_templates',
     'alert_states', 'location_details', 'notification_events', 'push_deliveries',
 )
 
@@ -61,8 +61,7 @@ def fixture(conn, scenario, repeat):
     amount = '5' if scenario.startswith('preparation_') else '10'
     if scenario == 'archive_location':
         amount = '0'
-    conn.execute('UPDATE stock_balances SET ready=? WHERE item_id=?', (amount, item))
-    conn.execute('UPDATE inventory_items SET quantity=? WHERE id=?', (amount, item))
+    conn.execute('UPDATE inventory_items SET ready=?, quantity=? WHERE id=?', (amount, float(amount), item))
     stock.alerts_changed(conn, item)
     reference = f'流程验证实验室{location}柜的100mL{name}'
     case = dict(operation=scenario, quantity=0, item_id=item, name=name, location=location, repeat=repeat)

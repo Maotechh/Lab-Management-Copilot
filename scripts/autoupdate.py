@@ -6,7 +6,11 @@ All inventory changes and rollback remain the responsibility of deploy/install.s
 from __future__ import annotations
 
 import argparse
-import fcntl
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows dev host
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import re

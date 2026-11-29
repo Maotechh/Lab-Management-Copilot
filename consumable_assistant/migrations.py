@@ -2,510 +2,734 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from pathlib import Path
+from decimal import Decimal, InvalidOperation
+from typing import Any
 
-UPLOAD_PREVIEW_SCHEMA = """
-CREATE TABLE IF NOT EXISTS upload_previews(
- id TEXT PRIMARY KEY, file_hash TEXT NOT NULL, content_hash TEXT NOT NULL, filename TEXT NOT NULL,
- mode TEXT NOT NULL, rows TEXT NOT NULL, errors TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0,
- created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-"""
+from .database import SCHEMA_SQL, SCHEMA_VERSION
 
-SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT DEFAULT CURRENT_TIMESTAMP, report TEXT);
-CREATE TABLE IF NOT EXISTS stock_balances(
- item_id INTEGER PRIMARY KEY REFERENCES inventory_items(id),
- ready TEXT NOT NULL, cleaning TEXT NOT NULL DEFAULT '0', repair TEXT NOT NULL DEFAULT '0',
- quarantine TEXT NOT NULL DEFAULT '0', version INTEGER NOT NULL DEFAULT 1,
- review_reason TEXT, original_quantity TEXT, active INTEGER NOT NULL DEFAULT 1,
- usage_type TEXT NOT NULL DEFAULT 'unclassified', conversions TEXT NOT NULL DEFAULT '{{}}');
-CREATE TABLE IF NOT EXISTS operation_requests(
- request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
- actor TEXT NOT NULL, device_id TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS stock_events(
- id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL REFERENCES inventory_items(id),
- action TEXT NOT NULL, changes TEXT NOT NULL, snapshot TEXT NOT NULL, note TEXT,
- actor TEXT NOT NULL, device_id TEXT, request_id TEXT, related_id INTEGER,
- legacy_transaction_id INTEGER, reversed_by INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE INDEX IF NOT EXISTS idx_events_item ON stock_events(item_id,id);
-CREATE TABLE IF NOT EXISTS loans(
- id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL REFERENCES inventory_items(id),
- quantity TEXT NOT NULL, outstanding TEXT NOT NULL, borrower TEXT NOT NULL, purpose TEXT NOT NULL,
- destination TEXT NOT NULL, due_at TEXT NOT NULL, actor TEXT NOT NULL,
- schedule_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS lesson_templates(
- id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, course TEXT NOT NULL,
- lines TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE IF NOT EXISTS schedules(
- id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, course TEXT NOT NULL,
- starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, venue TEXT NOT NULL, actor TEXT NOT NULL,
- lines TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'reserved', version INTEGER NOT NULL DEFAULT 1,
- created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS reservations(
- id INTEGER PRIMARY KEY AUTOINCREMENT, schedule_id INTEGER NOT NULL REFERENCES schedules(id),
- item_id INTEGER NOT NULL REFERENCES inventory_items(id), quantity TEXT NOT NULL, action TEXT NOT NULL,
- UNIQUE(schedule_id,item_id,action));
-CREATE TABLE IF NOT EXISTS purchase_orders(
- id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL REFERENCES inventory_items(id),
- quantity TEXT NOT NULL, received TEXT NOT NULL DEFAULT '0', actor TEXT NOT NULL,
- expected_at TEXT NOT NULL, note TEXT, status TEXT NOT NULL DEFAULT 'ordered',
- version INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS stock_counts(
- id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL REFERENCES inventory_items(id),
- before_quantity TEXT NOT NULL, actual_quantity TEXT NOT NULL, reason TEXT NOT NULL,
- actor TEXT NOT NULL, event_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS location_details(
- lab TEXT NOT NULL, location_code TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
- photo_path TEXT, version INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(lab,location_code));
-{UPLOAD_PREVIEW_SCHEMA}
-CREATE TABLE IF NOT EXISTS alert_states(
- item_id INTEGER PRIMARY KEY REFERENCES inventory_items(id), is_low INTEGER NOT NULL,
- event_id INTEGER, acknowledged INTEGER NOT NULL DEFAULT 0, snooze_until TEXT,
- last_reminded_at TEXT);
-CREATE TABLE IF NOT EXISTS notification_events(
- id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER, kind TEXT NOT NULL,
- created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS push_subscriptions(
- id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT NOT NULL UNIQUE, subscription TEXT NOT NULL,
- actor TEXT NOT NULL, device_id TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
- created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS push_deliveries(
- event_id INTEGER NOT NULL REFERENCES notification_events(id), subscription_id INTEGER NOT NULL REFERENCES push_subscriptions(id),
- status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
- next_attempt TEXT DEFAULT CURRENT_TIMESTAMP, error TEXT, PRIMARY KEY(event_id,subscription_id));
-CREATE TABLE IF NOT EXISTS service_health(
- name TEXT PRIMARY KEY, status TEXT NOT NULL, checked_at TEXT DEFAULT CURRENT_TIMESTAMP, detail TEXT);
-"""
+OBSOLETE_TABLES = (
+    "procurement_receipts",
+    "procurement_demands",
+    "preparation_purchases",
+    "legacy_snapshots",
+    "inventory_transactions",
+    "stock_balances",
+)
 
 
-def migrate(conn: sqlite3.Connection) -> None:
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='schema_migrations'"
-    ).fetchone()
-    if (
-        exists
-        and conn.execute("SELECT 1 FROM schema_migrations WHERE version=1").fetchone()
-    ):
-        migrate_history(conn)
-        migrate_chat(conn)
-        migrate_runtime(conn)
-        migrate_lab(conn)
-        migrate_shared_runtime(conn)
-        migrate_exports(conn)
-        migrate_preparation_history(conn)
-        migrate_procurement(conn)
-        migrate_teacher_uploads(conn)
-        migrate_classroom_consumption(conn)
-        migrate_teacher_reconciliation(conn)
-        return
-    database = conn.execute("PRAGMA database_list").fetchone()[2]
-    if database:
-        backup = Path(database).with_suffix(".before-v1.db")
-        if not backup.exists():
-            with sqlite3.connect(backup) as destination:
-                conn.backup(destination)
-            backup.chmod(0o600)
+def _dec(value: Any, default: Decimal = Decimal(0)) -> Decimal:
+    if value is None:
+        return default
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, bool):
+        return Decimal(int(value))
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        return Decimal(str(round(value, 12)))
+    raw = str(value).strip()
+    if not raw:
+        return default
     try:
-        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
-        conn.execute(
-            "INSERT INTO schema_migrations(version,report) VALUES (1,?)",
-            (
-                json.dumps(
-                    {
-                        "items": conn.execute(
-                            "SELECT COUNT(*) FROM inventory_items"
-                        ).fetchone()[0],
-                        "history_preserved": True,
-                    }
-                ),
-            ),
-        )
-        conn.commit()
-        migrate_history(conn)
-        migrate_chat(conn)
-        migrate_runtime(conn)
-        migrate_lab(conn)
-        migrate_shared_runtime(conn)
-        migrate_exports(conn)
-        migrate_preparation_history(conn)
-        migrate_procurement(conn)
-        migrate_teacher_uploads(conn)
-        migrate_classroom_consumption(conn)
-        migrate_teacher_reconciliation(conn)
-    except Exception:
-        conn.rollback()
-        raise
+        return Decimal(raw)
+    except InvalidOperation:
+        return default
 
 
-def migrate_history(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=2").fetchone():
-        return
-    database = conn.execute("PRAGMA database_list").fetchone()[2]
-    if database:
-        backup = Path(database).with_suffix(".before-v2.db")
-        if not backup.exists():
-            with sqlite3.connect(backup) as destination:
-                conn.backup(destination)
-            backup.chmod(0o600)
-    try:
-        conn.executescript("""BEGIN IMMEDIATE;
-        CREATE TABLE legacy_snapshots(transaction_id INTEGER PRIMARY KEY, snapshot TEXT NOT NULL);
-        CREATE INDEX idx_loans_item ON loans(item_id);
-        CREATE INDEX idx_reservations_item ON reservations(item_id);
-        CREATE INDEX idx_purchase_item ON purchase_orders(item_id);
-        """)
-        for row in conn.execute(
-            "SELECT t.id,i.item_name,i.spec,i.unit,i.lab,i.location_code,i.category FROM inventory_transactions t JOIN inventory_items i ON i.id=t.item_id"
-        ).fetchall():
-            snapshot = dict(row)
-            transaction_id = snapshot.pop("id")
-            conn.execute(
-                "INSERT INTO legacy_snapshots VALUES (?,?)",
-                (transaction_id, json.dumps(snapshot, ensure_ascii=False)),
-            )
-        conn.execute(
-            "INSERT INTO schema_migrations(version,report) VALUES (2,?)",
-            (json.dumps({"legacy_snapshots": True}),),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+def _dec_text(value: Any, default: str = "0") -> str:
+    parsed = _dec(value, Decimal(default))
+    return format(parsed.normalize(), "f")
 
 
-def migrate_chat(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=3").fetchone():
-        return
-    database = conn.execute("PRAGMA database_list").fetchone()[2]
-    if database:
-        backup = Path(database).with_suffix(".before-v3.db")
-        if not backup.exists():
-            with sqlite3.connect(backup) as destination:
-                conn.backup(destination)
-            backup.chmod(0o600)
-    try:
-        conn.executescript("""BEGIN IMMEDIATE;
-        CREATE TABLE chat_conversations(
-            id TEXT PRIMARY KEY,
-            token_hash TEXT NOT NULL,
-            device_id TEXT NOT NULL,
-            title TEXT NOT NULL DEFAULT '新对话',
-            version INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE INDEX idx_chat_conversations_updated ON chat_conversations(updated_at DESC);
-        CREATE TABLE chat_messages(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
-            request_id TEXT NOT NULL,
-            role TEXT NOT NULL,
-            content TEXT NOT NULL,
-            result_json TEXT,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE(conversation_id,request_id,role)
-        );
-        CREATE INDEX idx_chat_messages_conversation ON chat_messages(conversation_id,id);
-        CREATE TABLE chat_tasks(
-            id TEXT PRIMARY KEY,
-            conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
-            message_id INTEGER NOT NULL REFERENCES chat_messages(id),
-            status TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            plan_json TEXT NOT NULL,
-            plan_hash TEXT NOT NULL,
-            preview_json TEXT NOT NULL,
-            request_id TEXT,
-            result_json TEXT,
-            expires_at TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE INDEX idx_chat_tasks_conversation ON chat_tasks(conversation_id,created_at DESC);
-        CREATE TABLE chat_tool_calls(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
-            message_id INTEGER NOT NULL REFERENCES chat_messages(id),
-            name TEXT NOT NULL,
-            arguments_json TEXT NOT NULL,
-            result_json TEXT NOT NULL,
-            provider TEXT,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE chat_attachments(
-            id TEXT PRIMARY KEY,
-            conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
-            filename TEXT NOT NULL,
-            content_type TEXT NOT NULL,
-            size INTEGER NOT NULL,
-            sha256 TEXT NOT NULL,
-            path TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE INDEX idx_chat_attachments_conversation ON chat_attachments(conversation_id,created_at DESC);
-        CREATE TABLE ai_provider_checks(
-            provider TEXT PRIMARY KEY,
-            model TEXT NOT NULL,
-            status TEXT NOT NULL,
-            checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            elapsed_ms INTEGER,
-            error_type TEXT
-        );
-        INSERT INTO schema_migrations(version,report)
-        VALUES (3,'{"chat":"persistent conversations and confirmation tasks","providers":"health checks"}');
-        COMMIT;
-        """)
-    except Exception:
-        conn.rollback()
-        raise
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,),
+        ).fetchone()
+    )
 
 
-def migrate_runtime(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=4").fetchone():
-        return
-    database = conn.execute("PRAGMA database_list").fetchone()[2]
-    if database:
-        backup = Path(database).with_suffix(".before-v4.db")
-        if not backup.exists():
-            with sqlite3.connect(backup) as destination:
-                conn.backup(destination)
-            backup.chmod(0o600)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        _ensure_column(conn, "chat_messages", "request_hash", "TEXT")
-        _ensure_column(conn, "chat_conversations", "active_message_id", "TEXT")
-        _ensure_column(conn, "chat_conversations", "active_until", "TEXT")
-        _ensure_column(conn, "source_rows", "duplicate_of", "INTEGER")
-        indexes = {
-            row["name"]: row
-            for row in conn.execute("PRAGMA index_list(source_rows)")
-        }
-        if any(index["unique"] for index in indexes.values()):
-            conn.execute(
-                "CREATE TABLE source_rows_v4 ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, row_hash TEXT NOT NULL, "
-                "source_file TEXT NOT NULL, source_sheet TEXT, source_row_number INTEGER, "
-                "category TEXT, lab TEXT, location_code TEXT, item_name TEXT NOT NULL, "
-                "normalized_name TEXT NOT NULL, spec TEXT, brand TEXT, quantity REAL NOT NULL DEFAULT 0, "
-                "unit TEXT, threshold REAL, remark TEXT, raw_json TEXT NOT NULL, "
-                "duplicate_of INTEGER, imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-            )
-            conn.execute(
-                "INSERT INTO source_rows_v4(id,row_hash,source_file,source_sheet,source_row_number,"
-                "category,lab,location_code,item_name,normalized_name,spec,brand,quantity,unit,"
-                "threshold,remark,raw_json,duplicate_of,imported_at) "
-                "SELECT id,row_hash,source_file,source_sheet,source_row_number,category,lab,"
-                "location_code,item_name,normalized_name,spec,brand,quantity,unit,threshold,"
-                "remark,raw_json,duplicate_of,imported_at FROM source_rows"
-            )
-            conn.execute("DROP TABLE source_rows")
-            conn.execute("ALTER TABLE source_rows_v4 RENAME TO source_rows")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_source_rows_hash ON source_rows(row_hash)")
-        active_tasks = conn.execute(
-            "SELECT id,conversation_id FROM chat_tasks "
-            "WHERE status IN ('awaiting_details','pending_confirmation','executing') "
-            "ORDER BY conversation_id,created_at DESC,id DESC"
-        ).fetchall()
-        seen = set()
-        for task in active_tasks:
-            if task["conversation_id"] in seen:
-                conn.execute(
-                    "UPDATE chat_tasks SET status='expired',updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (task["id"],),
-                )
-            else:
-                seen.add(task["conversation_id"])
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_one_active_task "
-            "ON chat_tasks(conversation_id) "
-            "WHERE status IN ('awaiting_details','pending_confirmation','executing')"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS chat_task_events ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES chat_tasks(id), "
-            "from_status TEXT, to_status TEXT NOT NULL, event_type TEXT NOT NULL, "
-            "request_id TEXT, detail_json TEXT NOT NULL DEFAULT '{}', "
-            "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_chat_task_events_task ON chat_task_events(task_id,id)"
-        )
-        conn.execute(
-            "INSERT INTO chat_task_events(task_id,from_status,to_status,event_type) "
-            "SELECT id,NULL,status,'migration_snapshot' FROM chat_tasks "
-            "WHERE NOT EXISTS (SELECT 1 FROM chat_task_events e WHERE e.task_id=chat_tasks.id)"
-        )
-        conn.execute(
-            "INSERT INTO schema_migrations(version,report) VALUES (4,?)",
-            (json.dumps({"chat_claims": True, "task_events": True, "source_duplicates": True}),),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+def _table_columns(conn: sqlite3.Connection, name: str) -> dict[str, str]:
+    if not _table_exists(conn, name):
+        return {}
+    return {
+        str(row["name"]): str(row["type"] or "").upper()
+        for row in conn.execute(f"PRAGMA table_info({name})").fetchall()
+    }
 
 
 def _ensure_column(
-    conn: sqlite3.Connection, table_name: str, column_name: str, column_type: str
+    conn: sqlite3.Connection, table_name: str, column_name: str, column_def: str
 ) -> None:
-    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table_name})")}
-    if column_name not in columns:
-        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+    cols = _table_columns(conn, table_name)
+    if cols and column_name not in cols:
+        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_def}")
 
 
-def migrate_lab(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=5").fetchone():
+def _exec_schema_statements(conn: sqlite3.Connection, *, tables_only: bool = False) -> None:
+    for statement in SCHEMA_SQL.split(";"):
+        sql = statement.strip()
+        if not sql:
+            continue
+        if tables_only and not sql.upper().startswith("CREATE TABLE"):
+            continue
+        conn.execute(sql)
+
+
+def _rebuild_source_rows(conn: sqlite3.Connection) -> int:
+    if not _table_exists(conn, "source_rows"):
+        return 0
+    cols = _table_columns(conn, "source_rows")
+    rows = [dict(r) for r in conn.execute("SELECT * FROM source_rows ORDER BY id").fetchall()]
+    conn.execute("DROP INDEX IF EXISTS legacy_source_rows_hash")
+    conn.execute(
+        """
+        CREATE TABLE _v20_source_rows (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            row_hash TEXT NOT NULL,
+            source_file TEXT NOT NULL,
+            source_sheet TEXT,
+            source_row_number INTEGER,
+            category TEXT,
+            lab TEXT,
+            location_code TEXT,
+            item_name TEXT NOT NULL,
+            normalized_name TEXT NOT NULL,
+            spec TEXT,
+            brand TEXT,
+            quantity TEXT NOT NULL DEFAULT '0',
+            unit TEXT,
+            threshold TEXT,
+            remark TEXT,
+            raw_json TEXT NOT NULL,
+            duplicate_of INTEGER,
+            imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    for row in rows:
+        threshold_val = row.get("threshold") if "threshold" in cols else None
+        threshold_txt = (
+            _dec_text(threshold_val)
+            if threshold_val is not None and str(threshold_val).strip() != ""
+            else None
+        )
+        conn.execute(
+            """
+            INSERT INTO _v20_source_rows(
+                id, row_hash, source_file, source_sheet, source_row_number,
+                category, lab, location_code, item_name, normalized_name,
+                spec, brand, quantity, unit, threshold, remark,
+                raw_json, duplicate_of, imported_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                row["id"],
+                row["row_hash"],
+                row["source_file"],
+                row.get("source_sheet"),
+                row.get("source_row_number"),
+                row.get("category"),
+                row.get("lab"),
+                row.get("location_code"),
+                row["item_name"],
+                row["normalized_name"],
+                row.get("spec"),
+                row.get("brand"),
+                _dec_text(row.get("quantity"), "0"),
+                row.get("unit"),
+                threshold_txt,
+                row.get("remark"),
+                row.get("raw_json") or "{}",
+                row.get("duplicate_of"),
+                row.get("imported_at") or "1970-01-01 00:00:00",
+            ),
+        )
+    conn.execute("DROP TABLE source_rows")
+    conn.execute("ALTER TABLE _v20_source_rows RENAME TO source_rows")
+    return len(rows)
+
+
+def _rebuild_inventory_items(conn: sqlite3.Connection) -> int:
+    if not _table_exists(conn, "inventory_items"):
+        return 0
+    item_cols = _table_columns(conn, "inventory_items")
+    has_balances = _table_exists(conn, "stock_balances")
+    balances: dict[int, dict[str, Any]] = {}
+    if has_balances:
+        balances = {
+            int(row["item_id"]): dict(row)
+            for row in conn.execute("SELECT * FROM stock_balances").fetchall()
+        }
+    legacy_borrow_items: set[int] = set()
+    if _table_exists(conn, "inventory_transactions"):
+        legacy_borrow_items = {
+            int(row[0])
+            for row in conn.execute(
+                "SELECT DISTINCT item_id FROM inventory_transactions WHERE action IN ('borrow','return')"
+            ).fetchall()
+        }
+
+    items = [dict(r) for r in conn.execute("SELECT * FROM inventory_items ORDER BY id").fetchall()]
+    conn.execute("DROP INDEX IF EXISTS idx_inventory_items_name")
+    conn.execute("DROP INDEX IF EXISTS idx_inventory_items_location")
+    conn.execute("DROP INDEX IF EXISTS idx_inventory_items_category")
+    conn.execute(
+        """
+        CREATE TABLE _v20_inventory_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_key TEXT NOT NULL UNIQUE,
+            category TEXT,
+            lab TEXT,
+            location_code TEXT,
+            item_name TEXT NOT NULL,
+            normalized_name TEXT NOT NULL,
+            spec TEXT,
+            brand TEXT,
+            unit TEXT NOT NULL DEFAULT '个',
+            ready TEXT NOT NULL DEFAULT '0',
+            cleaning TEXT NOT NULL DEFAULT '0',
+            repair TEXT NOT NULL DEFAULT '0',
+            quarantine TEXT NOT NULL DEFAULT '0',
+            threshold TEXT NOT NULL DEFAULT '0',
+            original_quantity TEXT,
+            review_reason TEXT,
+            usage_type TEXT NOT NULL DEFAULT 'unclassified',
+            conversions TEXT NOT NULL DEFAULT '{}',
+            active INTEGER NOT NULL DEFAULT 1,
+            version INTEGER NOT NULL DEFAULT 1,
+            remark TEXT,
+            source_count INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    for item in items:
+        item_id = int(item["id"])
+        bal = balances.get(item_id)
+        if bal is not None:
+            ready = _dec_text(bal.get("ready"), "0")
+            cleaning = _dec_text(bal.get("cleaning"), "0")
+            repair = _dec_text(bal.get("repair"), "0")
+            quarantine = _dec_text(bal.get("quarantine"), "0")
+            original_quantity = (
+                str(bal["original_quantity"])
+                if bal.get("original_quantity") is not None
+                else None
+            )
+            review_reason = bal.get("review_reason")
+            usage_type = str(bal.get("usage_type") or "unclassified")
+            conversions = str(bal.get("conversions") or "{}")
+            active = int(bal.get("active", 1))
+            version = int(bal.get("version", 1))
+        elif "ready" in item_cols:
+            ready = _dec_text(item.get("ready"), "0")
+            cleaning = _dec_text(item.get("cleaning"), "0")
+            repair = _dec_text(item.get("repair"), "0")
+            quarantine = _dec_text(item.get("quarantine"), "0")
+            original_quantity = item.get("original_quantity")
+            review_reason = item.get("review_reason")
+            usage_type = str(item.get("usage_type") or "unclassified")
+            conversions = str(item.get("conversions") or "{}")
+            active = int(item.get("active", 1))
+            version = int(item.get("version", 1))
+        else:
+            raw_qty = _dec(item.get("quantity"), Decimal(0))
+            reason = (
+                "原始数量为负数，请实物清点"
+                if raw_qty < 0
+                else ("历史借还需要核对" if item_id in legacy_borrow_items else None)
+            )
+            pos_qty = _dec_text(max(raw_qty, Decimal(0)), "0")
+            ready = pos_qty if not reason else "0"
+            cleaning = "0"
+            repair = "0"
+            quarantine = pos_qty if reason else "0"
+            original_quantity = _dec_text(raw_qty, "0")
+            review_reason = reason
+            usage_type = "unclassified"
+            conversions = "{}"
+            active = 1
+            version = 1
+
+        unit = str(item.get("unit") or "").strip() or "个"
+        threshold = _dec_text(item.get("threshold"), "0")
+        conn.execute(
+            """
+            INSERT INTO _v20_inventory_items(
+                id, item_key, category, lab, location_code, item_name, normalized_name,
+                spec, brand, unit, ready, cleaning, repair, quarantine, threshold,
+                original_quantity, review_reason, usage_type, conversions, active, version,
+                remark, source_count, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item_id,
+                item["item_key"],
+                item.get("category"),
+                item.get("lab"),
+                item.get("location_code"),
+                item["item_name"],
+                item["normalized_name"],
+                item.get("spec"),
+                item.get("brand"),
+                unit,
+                ready,
+                cleaning,
+                repair,
+                quarantine,
+                threshold,
+                original_quantity,
+                review_reason,
+                usage_type,
+                conversions,
+                active,
+                version,
+                item.get("remark"),
+                int(item.get("source_count") or 0),
+                item.get("updated_at") or "1970-01-01 00:00:00",
+            ),
+        )
+    conn.execute("DROP TABLE inventory_items")
+    conn.execute("ALTER TABLE _v20_inventory_items RENAME TO inventory_items")
+    return len(items)
+
+
+def _migrate_legacy_transactions(conn: sqlite3.Connection) -> int:
+    if not _table_exists(conn, "inventory_transactions"):
+        return 0
+    existing_legacy_ids = {
+        int(row[0])
+        for row in conn.execute(
+            "SELECT legacy_transaction_id FROM stock_events WHERE legacy_transaction_id IS NOT NULL"
+        ).fetchall()
+    }
+    snapshots: dict[int, dict[str, Any]] = {}
+    if _table_exists(conn, "legacy_snapshots"):
+        for row in conn.execute("SELECT transaction_id, snapshot FROM legacy_snapshots").fetchall():
+            try:
+                snapshots[int(row["transaction_id"])] = json.loads(row["snapshot"] or "{}")
+            except json.JSONDecodeError:
+                snapshots[int(row["transaction_id"])] = {}
+
+    items_lookup = {
+        int(row["id"]): dict(row)
+        for row in conn.execute(
+            "SELECT id, item_name, spec, unit, lab, location_code, category FROM inventory_items"
+        ).fetchall()
+    }
+    migrated = 0
+    for row in conn.execute("SELECT * FROM inventory_transactions ORDER BY id").fetchall():
+        tx = dict(row)
+        tx_id = int(tx["id"])
+        if tx_id in existing_legacy_ids:
+            continue
+        item_id = int(tx["item_id"])
+        if item_id not in items_lookup:
+            continue
+        base_snap = dict(snapshots.get(tx_id) or items_lookup[item_id])
+        base_snap.pop("id", None)
+        if tx.get("quantity_before") is not None:
+            base_snap["quantity_before"] = _dec_text(tx["quantity_before"])
+        base_snap["quantity_after"] = _dec_text(tx.get("quantity_after"), "0")
+        changes: dict[str, Any] = {"ready": _dec_text(tx.get("delta_quantity"), "0")}
+        if tx.get("threshold_before") is not None or tx.get("threshold_after") is not None:
+            changes["threshold_before"] = _dec_text(tx.get("threshold_before"), "0")
+            changes["threshold_after"] = _dec_text(tx.get("threshold_after"), "0")
+        conn.execute(
+            """
+            INSERT INTO stock_events(
+                item_id, action, changes, snapshot, note, actor,
+                legacy_transaction_id, reversed_by, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item_id,
+                str(tx.get("action") or "import"),
+                json.dumps(changes, ensure_ascii=False),
+                json.dumps(base_snap, ensure_ascii=False),
+                tx.get("note") or "",
+                str(tx.get("actor") or "system"),
+                tx_id,
+                tx.get("undone_by"),
+                tx.get("created_at") or "1970-01-01 00:00:00",
+            ),
+        )
+        migrated += 1
+    return migrated
+
+
+def _unify_purchasing_tables(conn: sqlite3.Connection) -> dict[str, int]:
+    prep_by_order: dict[int, int] = {}
+    if _table_exists(conn, "preparation_purchases"):
+        for row in conn.execute(
+            "SELECT preparation_id, order_id FROM preparation_purchases"
+        ).fetchall():
+            prep_by_order[int(row["order_id"])] = int(row["preparation_id"])
+
+    items_meta = {
+        int(row["id"]): dict(row)
+        for row in conn.execute(
+            "SELECT id, item_name, spec, unit FROM inventory_items"
+        ).fetchall()
+    }
+
+    old_orders = (
+        [dict(r) for r in conn.execute("SELECT * FROM purchase_orders ORDER BY id").fetchall()]
+        if _table_exists(conn, "purchase_orders")
+        else []
+    )
+    conn.execute("DROP INDEX IF EXISTS idx_purchase_item")
+    conn.execute("DROP INDEX IF EXISTS idx_purchase_prep")
+    conn.execute(
+        """
+        CREATE TABLE _v20_purchase_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id INTEGER REFERENCES inventory_items(id),
+            preparation_id INTEGER REFERENCES preparations(id),
+            item_name TEXT,
+            spec TEXT,
+            unit TEXT,
+            quantity TEXT NOT NULL,
+            received TEXT NOT NULL DEFAULT '0',
+            actor TEXT NOT NULL,
+            expected_at TEXT,
+            note TEXT,
+            status TEXT NOT NULL DEFAULT 'ordered',
+            version INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    for order in old_orders:
+        order_id = int(order["id"])
+        item_id = int(order["item_id"]) if order.get("item_id") is not None else None
+        meta = items_meta.get(item_id, {}) if item_id is not None else {}
+        prep_id = order.get("preparation_id") or prep_by_order.get(order_id)
+        conn.execute(
+            """
+            INSERT INTO _v20_purchase_orders(
+                id, item_id, preparation_id, item_name, spec, unit,
+                quantity, received, actor, expected_at, note, status, version, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                order_id,
+                item_id,
+                prep_id,
+                order.get("item_name") or meta.get("item_name"),
+                order.get("spec") if order.get("spec") is not None else meta.get("spec"),
+                order.get("unit") or meta.get("unit"),
+                _dec_text(order.get("quantity"), "0"),
+                _dec_text(order.get("received"), "0"),
+                str(order.get("actor") or "system"),
+                order.get("expected_at"),
+                order.get("note"),
+                str(order.get("status") or "ordered"),
+                int(order.get("version") or 1),
+                order.get("created_at") or "1970-01-01 00:00:00",
+            ),
+        )
+    if _table_exists(conn, "purchase_orders"):
+        conn.execute("DROP TABLE purchase_orders")
+    conn.execute("ALTER TABLE _v20_purchase_orders RENAME TO purchase_orders")
+
+    demand_id_map: dict[int, int] = {}
+    if _table_exists(conn, "procurement_demands"):
+        for row in conn.execute("SELECT * FROM procurement_demands ORDER BY id").fetchall():
+            demand = dict(row)
+            old_demand_id = int(demand["id"])
+            new_order_id = int(
+                conn.execute(
+                    """
+                    INSERT INTO purchase_orders(
+                        item_id, preparation_id, item_name, spec, unit,
+                        quantity, received, actor, expected_at, note, status, version, created_at
+                    )
+                    VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        demand.get("preparation_id"),
+                        demand.get("item_name"),
+                        demand.get("spec"),
+                        demand.get("unit"),
+                        _dec_text(demand.get("quantity"), "0"),
+                        _dec_text(demand.get("received"), "0"),
+                        str(demand.get("actor") or "system"),
+                        demand.get("expected_at"),
+                        demand.get("note"),
+                        str(demand.get("status") or "draft"),
+                        int(demand.get("version") or 1),
+                        demand.get("created_at") or "1970-01-01 00:00:00",
+                    ),
+                ).lastrowid
+            )
+            demand_id_map[old_demand_id] = new_order_id
+
+    migrated_receipts = 0
+    if _table_exists(conn, "procurement_receipts"):
+        for row in conn.execute("SELECT * FROM procurement_receipts ORDER BY id").fetchall():
+            receipt = dict(row)
+            mapped_order_id = demand_id_map.get(int(receipt["demand_id"]))
+            if mapped_order_id is None:
+                continue
+            event_id = int(receipt["event_id"])
+            conn.execute(
+                """
+                INSERT INTO purchase_receipts(order_id, item_id, quantity, event_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    mapped_order_id,
+                    int(receipt["item_id"]),
+                    _dec_text(receipt["quantity"], "0"),
+                    event_id,
+                    receipt.get("created_at") or "1970-01-01 00:00:00",
+                ),
+            )
+            conn.execute(
+                "UPDATE stock_events SET related_id=? WHERE id=?",
+                (mapped_order_id, event_id),
+            )
+            migrated_receipts += 1
+
+    if demand_id_map and _table_exists(conn, "preparations"):
+        for row in conn.execute("SELECT id, lines FROM preparations").fetchall():
+            try:
+                lines = json.loads(row["lines"] or "[]")
+            except json.JSONDecodeError:
+                continue
+            changed = False
+            for line in lines:
+                old_id = line.get("procurement_demand_id")
+                if old_id is not None and int(old_id) in demand_id_map:
+                    line["procurement_demand_id"] = demand_id_map[int(old_id)]
+                    changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE preparations SET lines=? WHERE id=?",
+                    (json.dumps(lines, ensure_ascii=False), row["id"]),
+                )
+
+    return {
+        "migrated_orders": len(old_orders),
+        "migrated_demands": len(demand_id_map),
+        "migrated_receipts": migrated_receipts,
+    }
+
+
+def _upgrade_existing_aux_tables(conn: sqlite3.Connection) -> None:
+    if _table_exists(conn, "chat_conversations"):
+        cols = _table_columns(conn, "chat_conversations")
+        if "token_hash" not in cols:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM chat_conversations").fetchall()]
+            conn.execute("DROP INDEX IF EXISTS idx_chat_conversations_owner_updated")
+            conn.execute("DROP INDEX IF EXISTS idx_chat_conversations_updated")
+            conn.execute(
+                """
+                CREATE TABLE _v20_chat_conversations (
+                    id TEXT PRIMARY KEY,
+                    token_hash TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '新对话',
+                    version INTEGER NOT NULL DEFAULT 1,
+                    active_message_id TEXT,
+                    active_until TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            for row in rows:
+                conn.execute(
+                    """
+                    INSERT INTO _v20_chat_conversations(
+                        id, token_hash, device_id, title, version,
+                        active_message_id, active_until, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        row["id"],
+                        row.get("token_hash") or row.get("owner_hash") or "",
+                        row.get("device_id") or "",
+                        row.get("title") or "新对话",
+                        int(row.get("version") or 1),
+                        row.get("active_message_id"),
+                        row.get("active_until"),
+                        row.get("created_at") or "1970-01-01 00:00:00",
+                        row.get("updated_at") or "1970-01-01 00:00:00",
+                    ),
+                )
+            conn.execute("DROP TABLE chat_conversations")
+            conn.execute("ALTER TABLE _v20_chat_conversations RENAME TO chat_conversations")
+        else:
+            _ensure_column(conn, "chat_conversations", "active_message_id", "TEXT")
+            _ensure_column(conn, "chat_conversations", "active_until", "TEXT")
+
+    _ensure_column(conn, "loans", "schedule_id", "INTEGER")
+    _ensure_column(conn, "upload_previews", "scope_json", "TEXT NOT NULL DEFAULT '{}'")
+    _ensure_column(conn, "classroom_consumption_rows", "signature", "TEXT")
+    _ensure_column(conn, "chat_messages", "request_hash", "TEXT")
+    _ensure_column(conn, "chat_messages", "actor", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "chat_messages", "device_id", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "chat_tasks", "initiator", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "chat_tasks", "confirmer", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "chat_tasks", "confirm_device", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "chat_runs", "callback_hash", "TEXT")
+    _ensure_column(conn, "chat_runs", "tool_calls", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "chat_runs", "result_json", "TEXT")
+    _ensure_column(conn, "chat_runs", "cancel_requested", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "chat_tool_calls", "provider", "TEXT")
+    _ensure_column(conn, "chat_tool_calls", "run_id", "TEXT")
+    _ensure_column(conn, "analysis_jobs", "run_id", "TEXT")
+    _ensure_column(conn, "analysis_jobs", "arguments_hash", "TEXT")
+
+
+
+
+def _reconcile_chat_tasks(conn: sqlite3.Connection) -> None:
+    if not _table_exists(conn, "chat_tasks"):
         return
-    database = conn.execute("PRAGMA database_list").fetchone()[2]
-    if database:
-        backup = Path(database).with_suffix(".before-v5.db")
-        if not backup.exists():
-            with sqlite3.connect(backup) as destination:
-                conn.backup(destination)
-            backup.chmod(0o600)
+    convs = [
+        row[0]
+        for row in conn.execute(
+            """
+            SELECT conversation_id FROM chat_tasks
+            WHERE status IN ('awaiting_details', 'pending_confirmation', 'executing')
+            GROUP BY conversation_id HAVING COUNT(*) > 1
+            """
+        ).fetchall()
+    ]
+    for conv_id in convs:
+        rows = conn.execute(
+            """
+            SELECT id, status FROM chat_tasks
+            WHERE conversation_id=?
+              AND status IN ('awaiting_details', 'pending_confirmation', 'executing')
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (conv_id,),
+        ).fetchall()
+        for stale in rows[1:]:
+            conn.execute(
+                "UPDATE chat_tasks SET status='expired', updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (stale["id"],),
+            )
+            if _table_exists(conn, "chat_task_events"):
+                conn.execute(
+                    """
+                    INSERT INTO chat_task_events(task_id, from_status, to_status, event_type, detail_json)
+                    VALUES (?, ?, 'expired', 'migrated_expire', '{}')
+                    """,
+                    (stale["id"], stale["status"]),
+                )
+    if _table_exists(conn, "chat_task_events"):
+        missing = conn.execute(
+            """
+            SELECT t.id, t.status FROM chat_tasks t
+            LEFT JOIN chat_task_events e ON e.task_id = t.id
+            WHERE e.id IS NULL
+            """
+        ).fetchall()
+        for row in missing:
+            conn.execute(
+                """
+                INSERT INTO chat_task_events(task_id, from_status, to_status, event_type, detail_json)
+                VALUES (?, NULL, ?, 'migrated_snapshot', '{}')
+                """,
+                (row["id"], row["status"]),
+            )
+
+
+def migrate(conn: sqlite3.Connection) -> dict[str, Any]:
+    if _table_exists(conn, "schema_migrations"):
+        existing = conn.execute(
+            "SELECT report FROM schema_migrations WHERE version=?",
+            (SCHEMA_VERSION,),
+        ).fetchone()
+        if existing:
+            conn.executescript(SCHEMA_SQL)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.commit()
+            try:
+                return json.loads(existing["report"] or "{}")
+            except json.JSONDecodeError:
+                return {"schema_version": SCHEMA_VERSION}
+
+    if conn.in_transaction:
+        conn.commit()
+
+    prev_isolation = conn.isolation_level
+    conn.isolation_level = None
+    conn.execute("PRAGMA foreign_keys = OFF")
     try:
         conn.execute("BEGIN IMMEDIATE")
-        for table, column, definition in (
-            ("chat_messages", "actor", "TEXT NOT NULL DEFAULT ''"),
-            ("chat_messages", "device_id", "TEXT NOT NULL DEFAULT ''"),
-            ("chat_tasks", "initiator", "TEXT NOT NULL DEFAULT ''"),
-            ("chat_tasks", "confirmer", "TEXT NOT NULL DEFAULT ''"),
-            ("chat_tasks", "confirm_device", "TEXT NOT NULL DEFAULT ''"),
-        ):
-            _ensure_column(conn, table, column, definition)
-        conn.execute("CREATE TABLE preparations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, course TEXT NOT NULL, venue TEXT NOT NULL, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, people INTEGER NOT NULL, group_size INTEGER NOT NULL, lines TEXT NOT NULL, schedule_id INTEGER REFERENCES schedules(id), actor TEXT NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        conn.execute("CREATE TABLE preparation_schedules (preparation_id INTEGER NOT NULL REFERENCES preparations(id), schedule_id INTEGER NOT NULL REFERENCES schedules(id), PRIMARY KEY(preparation_id,schedule_id))")
-        conn.execute("CREATE TABLE chat_runs (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES chat_conversations(id), message_id INTEGER NOT NULL UNIQUE REFERENCES chat_messages(id), status TEXT NOT NULL, request_json TEXT NOT NULL, actor TEXT NOT NULL, device_id TEXT NOT NULL, error TEXT, started_at TEXT, completed_at TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        conn.execute("CREATE TABLE chat_events (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL REFERENCES chat_conversations(id), kind TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        conn.execute("CREATE INDEX idx_chat_events_conversation ON chat_events(conversation_id,id)")
-        conn.execute("CREATE TABLE analysis_jobs (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES chat_conversations(id), status TEXT NOT NULL, result_json TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        conn.execute("UPDATE chat_tasks SET status='expired',updated_at=CURRENT_TIMESTAMP WHERE status IN ('awaiting_details','pending_confirmation','executing')")
-        conn.execute("UPDATE chat_conversations SET active_message_id=NULL,active_until=NULL")
-        conn.execute("INSERT INTO schema_migrations(version,report) VALUES (5,?)", (json.dumps({"shared_conversations": True, "dsh_runs": True, "preparations": True, "old_plans_require_preview": True}),))
-        conn.commit()
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                report TEXT
+            )
+            """
+        )
+        source_count = _rebuild_source_rows(conn)
+        item_count = _rebuild_inventory_items(conn)
+        _upgrade_existing_aux_tables(conn)
+        _exec_schema_statements(conn, tables_only=True)
+        _reconcile_chat_tasks(conn)
+        migrated_tx = _migrate_legacy_transactions(conn)
+        purchasing_stats = _unify_purchasing_tables(conn)
+
+        dropped: list[str] = []
+        for obsolete in OBSOLETE_TABLES:
+            if _table_exists(conn, obsolete):
+                conn.execute(f"DROP TABLE {obsolete}")
+                dropped.append(obsolete)
+
+        _exec_schema_statements(conn)
+        report = {
+            "schema_version": SCHEMA_VERSION,
+            "source_rows": source_count,
+            "inventory_items": item_count,
+            "migrated_legacy_transactions": migrated_tx,
+            **purchasing_stats,
+            "dropped_tables": dropped,
+        }
+        conn.execute(
+            """
+            INSERT INTO schema_migrations(version, report)
+            VALUES (?, ?)
+            ON CONFLICT(version) DO UPDATE SET
+                applied_at=CURRENT_TIMESTAMP,
+                report=excluded.report
+            """,
+            (SCHEMA_VERSION, json.dumps(report, ensure_ascii=False)),
+        )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.execute("COMMIT")
     except Exception:
-        conn.rollback()
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.isolation_level = prev_isolation
+
+    fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if fk_errors:
+        raise RuntimeError(f"Foreign key check failed after v20 migration: {fk_errors[:5]}")
+    integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+    if integrity != "ok":
+        raise RuntimeError(f"Integrity check failed after v20 migration: {integrity}")
+    return report
 
 
-def migrate_shared_runtime(conn: sqlite3.Connection) -> None:
-    """Extend persistent runs without changing inventory or prior history."""
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=6").fetchone():
-        return
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        for table, column, definition in (
-            ("chat_runs", "callback_hash", "TEXT"),
-            ("chat_runs", "tool_calls", "INTEGER NOT NULL DEFAULT 0"),
-            ("chat_runs", "result_json", "TEXT"),
-            ("chat_runs", "cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
-            ("chat_tool_calls", "run_id", "TEXT REFERENCES chat_runs(id)"),
-        ):
-            _ensure_column(conn, table, column, definition)
-        conn.execute("CREATE INDEX idx_chat_runs_queue ON chat_runs(status,message_id)")
-        conn.execute("CREATE UNIQUE INDEX idx_chat_runs_active ON chat_runs(conversation_id) WHERE status='running'")
-        conn.execute("INSERT INTO schema_migrations(version,report) VALUES (6,?)", (json.dumps({"durable_queue": True, "callback_capabilities": True}),))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-
-
-def migrate_exports(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=7").fetchone():
-        return
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("CREATE TABLE exported_files (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES chat_conversations(id), task_id TEXT REFERENCES chat_tasks(id), job_id TEXT REFERENCES analysis_jobs(id), filename TEXT NOT NULL, media_type TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, path TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        _ensure_column(conn, "analysis_jobs", "run_id", "TEXT REFERENCES chat_runs(id)")
-        _ensure_column(conn, "analysis_jobs", "arguments_hash", "TEXT")
-        conn.execute("CREATE UNIQUE INDEX idx_analysis_run_args ON analysis_jobs(run_id,arguments_hash)")
-        conn.execute("INSERT INTO schema_migrations(version,report) VALUES (7,?)", (json.dumps({"controlled_exports": True, "analysis_idempotency": True}),))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-
-
-def migrate_preparation_history(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=8").fetchone():
-        return
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        _ensure_column(conn, "preparation_schedules", "retired", "INTEGER NOT NULL DEFAULT 0")
-        conn.execute("CREATE TABLE preparation_purchases (preparation_id INTEGER NOT NULL REFERENCES preparations(id), order_id INTEGER NOT NULL REFERENCES purchase_orders(id), PRIMARY KEY(preparation_id,order_id))")
-        conn.execute("CREATE TABLE preparation_revisions (id INTEGER PRIMARY KEY AUTOINCREMENT, preparation_id INTEGER NOT NULL REFERENCES preparations(id), version INTEGER NOT NULL, actor TEXT NOT NULL, note TEXT NOT NULL, snapshot TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
-        for row in conn.execute("SELECT id,lines FROM preparations").fetchall():
-            for line in json.loads(row["lines"]):
-                if line.get("purchase_draft_id"):
-                    conn.execute("INSERT OR IGNORE INTO preparation_purchases VALUES (?,?)", (row["id"], line["purchase_draft_id"]))
-        conn.execute("INSERT INTO schema_migrations(version,report) VALUES (8,?)", (json.dumps({"preparation_revision_history": True}),))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-
-
-def migrate_procurement(conn: sqlite3.Connection) -> None:
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=9").fetchone():
-        return
-    with conn:
-        conn.execute("CREATE TABLE procurement_demands (id INTEGER PRIMARY KEY AUTOINCREMENT, preparation_id INTEGER REFERENCES preparations(id), item_name TEXT NOT NULL, spec TEXT NOT NULL, unit TEXT NOT NULL, quantity TEXT NOT NULL, received TEXT NOT NULL DEFAULT '0', actor TEXT NOT NULL, expected_at TEXT, note TEXT, status TEXT NOT NULL DEFAULT 'draft', version INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        conn.execute("CREATE TABLE procurement_receipts (id INTEGER PRIMARY KEY AUTOINCREMENT, demand_id INTEGER NOT NULL REFERENCES procurement_demands(id), item_id INTEGER NOT NULL REFERENCES inventory_items(id), quantity TEXT NOT NULL, event_id INTEGER NOT NULL REFERENCES stock_events(id), created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        conn.execute("INSERT INTO schema_migrations(version,report) VALUES (9,?)", (json.dumps({"unregistered_material_procurement": True}),))
-
-
-def migrate_teacher_uploads(conn):
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=10").fetchone():
-        return
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("CREATE TABLE upload_events(batch_id TEXT NOT NULL REFERENCES upload_previews(id), event_id INTEGER PRIMARY KEY REFERENCES stock_events(id), item_id INTEGER NOT NULL REFERENCES inventory_items(id), created_item INTEGER NOT NULL)")
-        conn.execute("CREATE INDEX idx_upload_events_batch ON upload_events(batch_id,item_id)")
-        conn.execute("CREATE TABLE reference_files(id INTEGER PRIMARY KEY, filename TEXT NOT NULL, category TEXT NOT NULL, digest TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, actor TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        conn.execute("CREATE UNIQUE INDEX idx_reference_active ON reference_files(digest,category) WHERE active=1")
-        conn.execute("CREATE TABLE reference_positions(id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES reference_files(id), sheet TEXT, source_row INTEGER, item_name TEXT NOT NULL, spec TEXT, unit TEXT, lab TEXT, location_code TEXT, original_location TEXT, original_quantity TEXT)")
-        conn.execute("INSERT INTO schema_migrations(version,report) VALUES (10,'{\"teacher_uploads\":true}')")
-
-
-def migrate_classroom_consumption(conn):
-    if conn.execute("SELECT 1 FROM schema_migrations WHERE version=11").fetchone():
-        return
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute("""CREATE TABLE classroom_consumption_rows(
-            file_hash TEXT NOT NULL, source_sheet TEXT NOT NULL, source_row INTEGER NOT NULL,
-            event_id INTEGER PRIMARY KEY REFERENCES stock_events(id))""")
-        conn.execute("""CREATE INDEX idx_classroom_consumption_source
-            ON classroom_consumption_rows(file_hash,source_sheet,source_row)""")
-        conn.execute("INSERT INTO schema_migrations(version,report) VALUES (11,'{\"classroom_consumption_sources\":true}')")
-
-def migrate_teacher_reconciliation(conn):
-    from .workflows import classroom_signature
-
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        if conn.execute("SELECT 1 FROM schema_migrations WHERE version=12").fetchone():
-            return
-        conn.execute(UPLOAD_PREVIEW_SCHEMA)
-        conn.execute("ALTER TABLE upload_previews ADD COLUMN scope_json TEXT NOT NULL DEFAULT '{}'")
-        conn.execute("ALTER TABLE classroom_consumption_rows ADD COLUMN signature TEXT")
-        conn.execute("CREATE INDEX idx_classroom_signature ON classroom_consumption_rows(signature)")
-        signatures = {}
-        for preview in conn.execute("SELECT file_hash,rows FROM upload_previews WHERE mode='prepare' AND committed=1"):
-            for row in json.loads(preview["rows"]):
-                if not row.get("locations") or not row.get("source_sheet") or not row.get("source_row"):
-                    continue
-                key = (preview["file_hash"], row["source_sheet"], row["source_row"])
-                for location in row["locations"]:
-                    signatures.setdefault((*key, location["item_id"]), set()).add(classroom_signature(row, location))
-        updates = []
-        if signatures:
-            for event in conn.execute("""SELECT r.*,e.item_id FROM classroom_consumption_rows r
-                                          JOIN stock_events e ON e.id=r.event_id"""):
-                matches = signatures.get((event["file_hash"], event["source_sheet"], event["source_row"], event["item_id"]), ())
-                if len(matches) == 1:
-                    updates.append((next(iter(matches)), event["event_id"]))
-        conn.executemany("UPDATE classroom_consumption_rows SET signature=? WHERE event_id=?", updates)
-        conn.execute("INSERT INTO schema_migrations(version,report) VALUES (12,?)",
-                     (json.dumps({"teacher_reconciliation": True}),))
+migrate_runtime = migrate

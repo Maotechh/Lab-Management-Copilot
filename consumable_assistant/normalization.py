@@ -72,6 +72,20 @@ def normalize_text(value: Any) -> str:
     return text
 
 
+def parse_decimal(value: Any) -> Decimal | None:
+    text = clean_cell(value)
+    if text is None:
+        return None
+    text = unicodedata.normalize("NFKC", text)
+    match = re.search(r"-?\d+(?:\.\d+)?", text)
+    if not match:
+        return None
+    try:
+        return Decimal(match.group(0))
+    except (InvalidOperation, ValueError):
+        return None
+
+
 def parse_float(value: Any) -> float | None:
     text = clean_cell(value)
     if text is None:
