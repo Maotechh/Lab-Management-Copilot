@@ -418,9 +418,12 @@ def test_preview_captures_new_item_and_purchase_draft_without_writes(db):
 
 
 def test_chat_conversation_preview_confirm_is_idempotent(db, monkeypatch):
+    from conftest import auth_headers, make_user
+
     from consumable_assistant import server
 
     item = make_item(db)
+    _user, token = make_user(db, username="chat_teacher", display_name="Teacher")
     path = Path(db.execute("PRAGMA database_list").fetchone()[2])
     monkeypatch.setattr(server, "connect", lambda: connect(path))
     scripted_agent(monkeypatch, iter([
@@ -428,11 +431,11 @@ def test_chat_conversation_preview_confirm_is_idempotent(db, monkeypatch):
         {"calls": [{"name": "business_preview", "arguments": {"kind": "stock", "payload": {"item_id": item, "action": "consume", "quantity": "2", "unit": "个"}}}]},
     ]))
     with TestClient(server.app) as client:
-        headers = {"X-Device-ID": "chat-device"}
+        headers = auth_headers(token, **{"X-Device-ID": "chat-device"})
         created = client.post("/api/chat/conversations", headers=headers)
         assert created.status_code == 200, created.text
         identity = created.json()
-        auth = {**headers, "X-Chat-Token": identity["token"], "X-Actor": "Teacher"}
+        auth = {**headers, "X-Chat-Token": identity["token"]}
         message = {
             "message_id": uuid.uuid4().hex,
             "text": "玻璃烧杯用了2个不放回",
@@ -447,7 +450,7 @@ def test_chat_conversation_preview_confirm_is_idempotent(db, monkeypatch):
         import time
 
         for _ in range(100):
-            run = client.get(f"/api/chat/runs/{queued['run_id']}").json()
+            run = client.get(f"/api/chat/runs/{queued['run_id']}", headers=auth).json()
             if run["status"] not in {"queued", "running"}:
                 break
             time.sleep(0.02)
@@ -476,7 +479,7 @@ def test_chat_conversation_preview_confirm_is_idempotent(db, monkeypatch):
         assert stock.view(db, item)["ready"] == "98"
         assert client.get(
             f"/api/chat/conversations/{identity['conversation_id']}",
-            headers={"X-Device-ID": "another-device"},
+            headers=auth_headers(token, **{"X-Device-ID": "another-device"}),
         ).status_code == 200
 
 

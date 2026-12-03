@@ -365,11 +365,19 @@ def write(
     device_id: str,
     payload: dict[str, Any],
     fn: Callable[[], dict[str, Any]],
+    *,
+    actor_user_id: int | None = None,
 ) -> dict[str, Any]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         result = write_in_transaction(
-            conn, request_id, actor, device_id, payload, fn
+            conn,
+            request_id,
+            actor,
+            device_id,
+            payload,
+            fn,
+            actor_user_id=actor_user_id,
         )
         conn.commit()
         return result
@@ -385,6 +393,8 @@ def write_in_transaction(
     device_id: str,
     payload: dict[str, Any],
     fn: Callable[[], dict[str, Any]],
+    *,
+    actor_user_id: int | None = None,
 ) -> dict[str, Any]:
     if (
         not request_id
@@ -400,23 +410,35 @@ def write_in_transaction(
         "SELECT * FROM operation_requests WHERE request_id=?", (request_id,)
     ).fetchone()
     if old:
+        same_user = (
+            actor_user_id is None
+            or old["actor_user_id"] is None
+            or int(old["actor_user_id"]) == int(actor_user_id)
+        )
         if (
             old["fingerprint"] != fingerprint
             or old["actor"] != actor
             or old["device_id"] != device_id
+            or not same_user
         ):
             raise Conflict("请求编号已经用于其他操作")
         return json.loads(old["result"])
     first = conn.execute("SELECT COALESCE(MAX(id), 0) FROM stock_events").fetchone()[0]
     result = fn()
     conn.execute(
-        "UPDATE stock_events SET request_id=?, device_id=? WHERE id>?",
-        (request_id, device_id, first),
+        """
+        UPDATE stock_events
+        SET request_id=?, device_id=?, actor_user_id=COALESCE(actor_user_id, ?)
+        WHERE id>?
+        """,
+        (request_id, device_id, actor_user_id, first),
     )
     conn.execute(
         """
-        INSERT INTO operation_requests(request_id, fingerprint, result, actor, device_id)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO operation_requests(
+            request_id, fingerprint, result, actor, device_id, actor_user_id
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
         """,
         (
             request_id,
@@ -424,6 +446,7 @@ def write_in_transaction(
             json.dumps(result, ensure_ascii=False, default=str),
             actor,
             device_id,
+            actor_user_id,
         ),
     )
     return result

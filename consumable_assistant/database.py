@@ -8,13 +8,60 @@ from typing import Any
 
 from .settings import DB_PATH, ensure_data_dir
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
     applied_at TEXT DEFAULT CURRENT_TIMESTAMP,
     report TEXT
+);
+
+CREATE TABLE IF NOT EXISTS permission_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    permissions_json TEXT NOT NULL DEFAULT '[]',
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    permissions_json TEXT NOT NULL DEFAULT '[]',
+    template_id INTEGER REFERENCES permission_templates(id) ON DELETE SET NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    must_change_password INTEGER NOT NULL DEFAULT 0,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    device_id TEXT,
+    ip_address TEXT,
+    user_agent TEXT,
+    expires_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS auth_audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    target_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    action TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    ip_address TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS source_rows (
@@ -92,6 +139,7 @@ CREATE TABLE IF NOT EXISTS operation_requests (
     result TEXT NOT NULL,
     actor TEXT NOT NULL,
     device_id TEXT,
+    actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -103,6 +151,7 @@ CREATE TABLE IF NOT EXISTS stock_events (
     snapshot TEXT NOT NULL,
     note TEXT,
     actor TEXT NOT NULL,
+    actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     device_id TEXT,
     request_id TEXT,
     related_id INTEGER,
@@ -310,6 +359,7 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint TEXT NOT NULL UNIQUE,
     subscription TEXT NOT NULL,
     actor TEXT NOT NULL,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     device_id TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
@@ -345,6 +395,7 @@ CREATE TABLE IF NOT EXISTS chat_conversations (
     id TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL,
     device_id TEXT NOT NULL,
+    owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     title TEXT NOT NULL DEFAULT '新对话',
     version INTEGER NOT NULL DEFAULT 1,
     active_message_id TEXT,
@@ -379,7 +430,9 @@ CREATE TABLE IF NOT EXISTS chat_tasks (
     request_id TEXT,
     result_json TEXT,
     initiator TEXT NOT NULL DEFAULT '',
+    initiator_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     confirmer TEXT NOT NULL DEFAULT '',
+    confirmer_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     confirm_device TEXT NOT NULL DEFAULT '',
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -404,6 +457,7 @@ CREATE TABLE IF NOT EXISTS chat_runs (
     status TEXT NOT NULL,
     request_json TEXT NOT NULL,
     actor TEXT NOT NULL,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     device_id TEXT NOT NULL,
     error TEXT,
     callback_hash TEXT,
@@ -492,6 +546,11 @@ CREATE INDEX IF NOT EXISTS idx_chat_events_conversation ON chat_events(conversat
 CREATE INDEX IF NOT EXISTS idx_chat_runs_queue ON chat_runs(status, message_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_runs_active ON chat_runs(conversation_id) WHERE status='running';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_analysis_run_args ON analysis_jobs(run_id, arguments_hash);
+CREATE INDEX IF NOT EXISTS idx_users_active ON users(active, is_admin);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_created ON auth_audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_conversations_owner ON chat_conversations(owner_user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_stock_events_actor_user ON stock_events(actor_user_id, id);
 """
 
 
@@ -512,13 +571,13 @@ def init_db(conn: sqlite3.Connection) -> None:
     has_migrations = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
     ).fetchone()
-    is_v20 = bool(
+    is_current = bool(
         has_migrations
         and conn.execute(
             "SELECT 1 FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)
         ).fetchone()
     )
-    if not has_items or is_v20:
+    if not has_items or is_current:
         conn.executescript(SCHEMA_SQL)
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, report) VALUES (?, ?)",

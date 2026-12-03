@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 from .. import ledger as stock
 from .. import settings
+from ..auth import PermissionDeniedError, check_tool_permissions, load_user_by_id
 from ..domain.sheet_imports import COUNT_MODES
 from .conversations import (
     MAX_MESSAGE_LENGTH,
@@ -128,9 +129,18 @@ def execute_tool(
             raise ValueError("此工具未获允许")
         if row["tool_calls"] >= MAX_TOOL_CALLS_PER_RUN:
             raise _RunLimitReached("运行已达到四十次工具调用限制，请发送继续说明")
+        run_user = (
+            load_user_by_id(conn, int(row["user_id"]))
+            if row["user_id"] is not None
+            else None
+        )
+        if row["user_id"] is not None and (not run_user or not run_user.active):
+            raise PermissionError("当前账号已停用或不存在")
         conn.execute("UPDATE chat_runs SET tool_calls=tool_calls+1 WHERE id=?", (run_id,))
         try:
             args = ToolArguments.model_validate(arguments).model_dump(exclude_none=True)
+            if run_user is not None:
+                check_tool_permissions(conn, name, args, run_user)
             attachments = [
                 dict(value)
                 for value in conn.execute(
@@ -219,7 +229,8 @@ def execute_tool(
                         args,
                         attachments,
                         dispatch_fn,
-                        row["actor"],
+                        run_user.display_name if run_user is not None else row["actor"],
+                        initiator_user_id=run_user.id if run_user is not None else None,
                     )
                 except Exception:
                     conn.execute("ROLLBACK TO replace_plan")
@@ -267,6 +278,23 @@ def execute_tool(
                     f"python/{settings.GENAI_MODEL}",
                     run_id=run_id,
                 )
+        except PermissionDeniedError as exc:
+            result = {
+                "status": "permission_denied",
+                "error": str(exc),
+                "missing_permissions": exc.missing_permissions,
+                "reply": str(exc),
+            }
+            _record_tool_call(
+                conn,
+                row["conversation_id"],
+                row["message_id"],
+                name,
+                arguments,
+                result,
+                f"python/{settings.GENAI_MODEL}",
+                run_id=run_id,
+            )
         except (ValueError, ValidationError, KeyError, TypeError) as exc:
             result = {"status": "needs_details", "error": str(exc), "reply": str(exc)}
             _record_tool_call(
@@ -461,6 +489,21 @@ def process_run(
         "SELECT * FROM chat_tasks WHERE conversation_id=? AND id=?",
         (conversation_id, request.task_id),
     ).fetchone()
+    run_user = (
+        load_user_by_id(conn, int(run["user_id"]))
+        if run.get("user_id") is not None
+        else None
+    )
+    if run.get("user_id") is not None and (not run_user or not run_user.active):
+        return finish(
+            conn,
+            run,
+            {
+                "status": "failed",
+                "reply": "当前账号已被停用，无法继续执行此对话请求。",
+                "error_detail": "账号已停用",
+            },
+        )
     try:
         if _is_confirm(request.text):
             if request.attachments or not pending or request.plan_hash != pending["plan_hash"]:
@@ -478,6 +521,7 @@ def process_run(
                     dispatch_fn,
                     expected_plan_hash=request.plan_hash,
                     run_id=run["id"],
+                    confirmer_user=run_user,
                 )
                 response = {
                     "status": "completed",
@@ -519,6 +563,12 @@ def process_run(
                 "current_time": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
                 "current_message": request.text,
             }
+            if run_user is not None:
+                context_obj["current_user"] = {
+                    "display_name": run_user.display_name,
+                    "is_admin": run_user.is_admin,
+                    "permissions": run_user.effective_permissions(),
+                }
             from ..attachments import image_payload
 
             images = [
@@ -547,7 +597,9 @@ def process_run(
                     lookup or not reply_guidance(loop_result.get("reply", ""))
                 ):
                     retry_context = dict(context_obj)
-                    if lookup:
+                    if lookup and (
+                        run_user is None or run_user.has_permission("inventory:read")
+                    ):
                         fresh = execute_tool(
                             conn,
                             run["id"],
@@ -626,6 +678,14 @@ def process_run(
         return finish(conn, run, response)
     except PlanChanged as exc:
         return finish(conn, run, exc.response)
+    except PermissionDeniedError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        return finish(
+            conn,
+            run,
+            {"status": "needs_details", "reply": str(exc)},
+        )
     except LLMError as exc:
         if conn.in_transaction:
             conn.rollback()
@@ -675,9 +735,13 @@ def process_message(
     device_id: str,
     dispatch_fn: Callable[..., Any],
     history_fn: Callable[..., Any],
+    *,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     """Synchronous adapter for maintenance and tests; HTTP uses the durable queue."""
-    queued = enqueue(conn, conversation_id, request, actor, device_id)
+    queued = enqueue(
+        conn, conversation_id, request, actor, device_id, user_id=user_id
+    )
     if queued["status"] not in {"queued", "running"}:
         return queued.get("result") or queued
     run = claim(conn, queued["run_id"])
@@ -844,7 +908,12 @@ def cancel_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any]:
 
 
 def retry_run(
-    conn: sqlite3.Connection, run_id: str, actor: str, device_id: str
+    conn: sqlite3.Connection,
+    run_id: str,
+    actor: str,
+    device_id: str,
+    *,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM chat_runs WHERE id=?", (run_id,)).fetchone()
     if not row:
@@ -881,7 +950,15 @@ def retry_run(
         task_id=task_id,
         plan_hash=plan_hash,
     )
-    return enqueue(conn, row["conversation_id"], request, actor or row["actor"] or "", device_id)
+    resolved_uid = user_id if user_id is not None else row["user_id"]
+    return enqueue(
+        conn,
+        row["conversation_id"],
+        request,
+        actor or row["actor"] or "",
+        device_id,
+        user_id=resolved_uid,
+    )
 
 
 def recover(conn: sqlite3.Connection) -> None:

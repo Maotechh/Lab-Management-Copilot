@@ -76,14 +76,19 @@ def test_chat_serializes_concurrent_messages_per_conversation(db, monkeypatch):
 
 
 def test_form_preview_cross_device_confirmation_and_retry(db, monkeypatch):
-    from urllib.parse import quote
+    from conftest import auth_headers, make_user
 
     from consumable_assistant import server
 
     item = make_item(db)
+    _initiator, initiator_token = make_user(db, username="initiator_t", display_name="发起教师")
+    _confirmer, confirmer_token = make_user(db, username="confirmer_t", display_name="确认教师", is_admin=True)
     path = Path(db.execute("PRAGMA database_list").fetchone()[2])
     monkeypatch.setattr(server, "connect", lambda: connect(path))
-    headers = {"X-Request-ID": uuid.uuid4().hex, "X-Actor": quote("发起教师"), "X-Device-ID": "desktop"}
+    headers = auth_headers(
+        initiator_token,
+        **{"X-Request-ID": uuid.uuid4().hex, "X-Device-ID": "desktop"},
+    )
     payload = {"item_id": item, "action": "consume", "quantity": "2"}
     with TestClient(server.app) as client:
         response = client.post("/api/actions/stock", json=payload, headers=headers)
@@ -91,9 +96,11 @@ def test_form_preview_cross_device_confirmation_and_retry(db, monkeypatch):
         preview = response.json()
         assert preview["status"] == "pending_confirmation"
         assert stock.view(db, item)["ready"] == "100"
-        confirm = client.post(f"/api/chat/tasks/{preview['task_id']}/confirm",
-                             headers={"X-Actor": quote("确认教师"), "X-Device-ID": "phone"},
-                             json={"request_id": uuid.uuid4().hex, "plan_hash": preview["plan_hash"]})
+        confirm = client.post(
+            f"/api/chat/tasks/{preview['task_id']}/confirm",
+            headers=auth_headers(confirmer_token, **{"X-Device-ID": "phone"}),
+            json={"request_id": uuid.uuid4().hex, "plan_hash": preview["plan_hash"]},
+        )
         assert confirm.status_code == 200, confirm.text
         assert stock.view(db, item)["ready"] == "98"
         retry = client.post("/api/actions/stock", json=payload, headers=headers).json()
@@ -252,11 +259,19 @@ def test_explicit_edit_revokes_old_plan_before_native_model_response(db):
 
 
 def test_chat_checklist_editor_previews_edits_and_only_records_after_confirmation(db, monkeypatch):
+    from conftest import auth_headers, make_user
+
     from consumable_assistant import chat, server
 
     item = make_item(db, quantity=12)
-    conversation = chat.new_conversation(db, "old-device")["conversation_id"]
-    another = chat.new_conversation(db, "other-device")["conversation_id"]
+    teacher, token = make_user(
+        db,
+        username="checklist_teacher",
+        display_name="Teacher",
+        permissions=["inventory:read", "stock:borrow", "lesson:prepare", "ai:chat"],
+    )
+    conversation = chat.new_conversation(db, "old-device", owner_user_id=teacher.id)["conversation_id"]
+    another = chat.new_conversation(db, "other-device", owner_user_id=teacher.id)["conversation_id"]
     preview = flow.checklist(db, [
         {"name": "玻璃烧杯", "spec": "100mL", "unit": "个", "required_quantity": 3, "row_number": 1},
         {"name": "玻璃烧杯", "spec": "100mL", "unit": "个", "required_quantity": 99, "row_number": 2},
@@ -269,7 +284,7 @@ def test_chat_checklist_editor_previews_edits_and_only_records_after_confirmatio
     db.commit()
     database = Path(db.execute("PRAGMA database_list").fetchone()[2])
     monkeypatch.setattr(server, "connect", lambda: connect(database))
-    headers = {"X-Device-ID": "phone", "X-Actor": "Teacher"}
+    headers = auth_headers(token, **{"X-Device-ID": "phone"})
     body = {"selected_rows": [1], "actions": {"1": "borrow"}, "edits": {"1": {"item_id": item, "required_quantity": "2.5"}},
             "borrower": "Teacher", "purpose": "普通化学实验", "destination": "实验台",
             "due_at": "2027-01-01T12:00:00+08:00"}

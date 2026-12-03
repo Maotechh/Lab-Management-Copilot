@@ -9,11 +9,17 @@ import re
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
+from ..auth import (
+    AuthUser,
+    PermissionDeniedError,
+    can_access_conversation,
+    ensure_permission,
+)
 from ..settings import CONSUMABLE_PROFILE, PHOTO_DIR, STATIC_DIR
-from .deps import actor_name, db_connect, mutation
+from .deps import db_connect, mutation, require_permission, require_user
 
 router = APIRouter()
 
@@ -37,23 +43,30 @@ def app_health():
     return {"status": "ok"}
 
 
+_READ_ONLY_PERMS = frozenset({"inventory:read", "workflow:read", "data:export", "ai:chat"})
+
+
 @router.get("/api/config")
-def app_config():
+def app_config(user: AuthUser = Depends(require_user)):
     notifications_configured = all(
         os.environ.get(key)
         for key in ("VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "VAPID_SUBJECT")
     ) and os.environ.get("PUBLIC_BASE_URL", "").startswith("https://")
+    has_write = user.is_admin or bool(user.permissions - _READ_ONLY_PERMS)
     return {
         "profile": CONSUMABLE_PROFILE,
         "simulated": CONSUMABLE_PROFILE == "simulation",
-        "write_access": True,
+        "write_access": has_write,
+        "user": user.to_public_dict(),
         "inventory_confirmed": os.environ.get("CONSUMABLE_INVENTORY_CONFIRMED", "0") == "1",
         "notifications_configured": bool(notifications_configured),
     }
 
 
 @router.get("/api/events")
-async def events(request: Request):
+async def events(request: Request, user: AuthUser = Depends(require_user)):
+    can_view_all = user.has_permission("admin:users")
+
     async def stream():
         previous = None
         while not await request.is_disconnected():
@@ -64,12 +77,32 @@ async def events(request: Request):
                 alert = conn.execute(
                     "SELECT COALESCE(MAX(id), 0) FROM notification_events"
                 ).fetchone()[0]
-                chat_messages = conn.execute(
-                    "SELECT COALESCE(MAX(id), 0) FROM chat_messages"
-                ).fetchone()[0]
-                chat_tasks = conn.execute(
-                    "SELECT COALESCE(MAX(updated_at), '') FROM chat_tasks"
-                ).fetchone()[0]
+                if can_view_all:
+                    chat_messages = conn.execute(
+                        "SELECT COALESCE(MAX(id), 0) FROM chat_messages"
+                    ).fetchone()[0]
+                    chat_tasks = conn.execute(
+                        "SELECT COALESCE(MAX(updated_at), '') FROM chat_tasks"
+                    ).fetchone()[0]
+                else:
+                    chat_messages = conn.execute(
+                        """
+                        SELECT COALESCE(MAX(m.id), 0)
+                        FROM chat_messages m
+                        JOIN chat_conversations c ON c.id = m.conversation_id
+                        WHERE c.owner_user_id = ?
+                        """,
+                        (user.id,),
+                    ).fetchone()[0]
+                    chat_tasks = conn.execute(
+                        """
+                        SELECT COALESCE(MAX(t.updated_at), '')
+                        FROM chat_tasks t
+                        JOIN chat_conversations c ON c.id = t.conversation_id
+                        WHERE c.owner_user_id = ?
+                        """,
+                        (user.id,),
+                    ).fetchone()[0]
             marker = f"{current}:{alert}:{chat_messages}:{chat_tasks}"
             if marker != previous:
                 previous = marker
@@ -86,21 +119,21 @@ async def events(request: Request):
 
 
 @router.get("/api/ai/status")
-def ai_status():
+def ai_status(_user: AuthUser = Depends(require_user)):
     from ..genai import status
 
     return status()
 
 
 @router.post("/api/ai/check")
-def ai_check():
+def ai_check(_user: AuthUser = Depends(require_permission("admin:system"))):
     from ..genai import check_health
 
     return check_health(force=True)
 
 
 @router.get("/api/notifications/config")
-def notification_config():
+def notification_config(_user: AuthUser = Depends(require_user)):
     configured = all(
         os.environ.get(key)
         for key in ("VAPID_PRIVATE_KEY", "VAPID_PUBLIC_KEY", "VAPID_SUBJECT")
@@ -113,7 +146,10 @@ def notification_config():
 
 
 @router.get("/api/notifications/device")
-def notification_device(request: Request):
+def notification_device(
+    request: Request,
+    _user: AuthUser = Depends(require_user),
+):
     device_id = request.headers.get("x-device-id", "")
     with db_connect() as conn:
         rows = [
@@ -140,7 +176,10 @@ def notification_device(request: Request):
 
 
 @router.post("/api/notifications/test")
-def notification_test(request: Request):
+def notification_test(
+    request: Request,
+    _user: AuthUser = Depends(require_permission("admin:system")),
+):
     from scripts.check_device_notification import queue
 
     device_id = request.headers.get("x-device-id", "")
@@ -149,10 +188,15 @@ def notification_test(request: Request):
 
 
 @router.post("/api/notifications/subscribe")
-def subscribe(payload: dict, request: Request):
+def subscribe(
+    payload: dict,
+    request: Request,
+    user: AuthUser = Depends(require_user),
+):
     from ..notifications import validate_subscription
 
     validate_subscription(payload)
+    device_id = request.headers.get("x-device-id", "").strip() or "web"
 
     def execute():
         conn.execute(
@@ -168,8 +212,8 @@ def subscribe(payload: dict, request: Request):
             (
                 payload["endpoint"],
                 json.dumps(payload),
-                actor_name(request),
-                request.headers.get("x-device-id", ""),
+                user.display_name,
+                device_id,
             ),
         )
         subscription_id = conn.execute(
@@ -187,37 +231,53 @@ def subscribe(payload: dict, request: Request):
         return {"ok": True}
 
     with db_connect() as conn:
-        return mutation(request, conn, payload, execute)
+        return mutation(request, conn, payload, execute, user=user)
 
 
 @router.get("/api/media/{name}")
-def media(name: str):
+def media(name: str, user: AuthUser = Depends(require_user)):
     if re.fullmatch(r"attachment:[0-9a-f]{32}", name):
         from ..attachments import image_payload
 
         with db_connect() as conn:
             row = conn.execute(
-                "SELECT path, filename FROM chat_attachments WHERE id=?",
+                """
+                SELECT a.path, a.filename, c.owner_user_id
+                FROM chat_attachments a
+                JOIN chat_conversations c ON c.id = a.conversation_id
+                WHERE a.id=?
+                """,
                 (name[11:],),
             ).fetchone()
             if not row:
                 raise HTTPException(404, "照片不存在")
+            if not can_access_conversation(user, row):
+                raise PermissionDeniedError(["admin:users"], "无权查看其他账号的会话附件")
             payload = image_payload(Path(row["path"]), row["filename"])
             return Response(base64.b64decode(payload["data"]), media_type="image/jpeg")
+    ensure_permission(user, "inventory:read")
     if not re.fullmatch(r"(?:[0-9a-f]{32}|chat-[0-9a-f]{32})\.jpg", name):
         raise HTTPException(status_code=404)
     return FileResponse(PHOTO_DIR / name, media_type="image/jpeg")
 
 
 @router.get("/api/downloads/{file_id}")
-def download(file_id: str):
+def download(file_id: str, user: AuthUser = Depends(require_user)):
+    ensure_permission(user, "data:export")
     with db_connect() as conn:
         row = conn.execute(
-            "SELECT * FROM exported_files WHERE id=?",
+            """
+            SELECT f.*, c.owner_user_id
+            FROM exported_files f
+            JOIN chat_conversations c ON c.id = f.conversation_id
+            WHERE f.id=?
+            """,
             (file_id,),
         ).fetchone()
         if not row:
             raise HTTPException(404, "导出文件不存在")
+        if not can_access_conversation(user, row):
+            raise PermissionDeniedError(["admin:users"], "无权下载其他账号导出的文件")
         path = Path(row["path"])
         if not path.is_file():
             raise HTTPException(404, "导出文件不存在")

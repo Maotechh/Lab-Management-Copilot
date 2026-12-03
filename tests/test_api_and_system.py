@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 from conftest import (
+    auth_headers,
     make_item,
+    make_user,
     nullcontext_db,
     operation,
 )
@@ -22,10 +24,11 @@ def test_search_alert_and_history_quantities_keep_decimal_text(db, monkeypatch):
     item = make_item(db, quantity="0.3")
     operation(db, item, "threshold", "0.5")
     assert list_alerts(db)[0]["missing_quantity"] == "0.2"
+    _user, token = make_user(db, username="reader")
     path = Path(db.execute("PRAGMA database_list").fetchone()[2])
     monkeypatch.setattr(server, "connect", lambda: connect(path))
     with TestClient(server.app) as client:
-        result = client.get("/api/items/search?q=烧杯").json()
+        result = client.get("/api/items/search?q=烧杯", headers=auth_headers(token)).json()
         assert result["quantity_by_unit"]["个"] == "0.3"
     operation(db, item, "consume", "0.1")
     history = server.history_rows(db, {})
@@ -341,7 +344,12 @@ def test_chat_history_export_preserves_filters_decimal_values_and_literal_text(d
     item = make_item(db, name='=1+1', quantity='0.3', unit='克')
     event = operation(db, item, 'consume', '0.1', note='=HYPERLINK("https://example.org")')['id']
     db.execute("UPDATE stock_events SET created_at='2026-11-07 17:00:00' WHERE id=?", (event,))
-    conversation = chat.new_conversation(db, 'desktop')['conversation_id']
+    exporter, token = make_user(
+        db,
+        username="exporter",
+        permissions=["inventory:read", "workflow:read", "data:export", "ai:chat"],
+    )
+    conversation = chat.new_conversation(db, 'desktop', owner_user_id=exporter.id)['conversation_id']
     db.commit()
     database = Path(db.execute('PRAGMA database_list').fetchone()[2])
     before = digest(database)
@@ -367,9 +375,10 @@ def test_chat_history_export_preserves_filters_decimal_values_and_literal_text(d
     assert metadata['row_count'] == 1 and metadata['generated_at'].endswith('+08:00')
     monkeypatch.setattr(server, 'connect', lambda: connect(database))
     with TestClient(server.app) as client:
-        download = client.get(result['url'])
+        headers = auth_headers(token)
+        download = client.get(result['url'], headers=headers)
         assert download.status_code == 200 and download.content == content
-        direct = client.get('/api/export/history', params=filters)
+        direct = client.get('/api/export/history', params=filters, headers=headers)
         assert direct.status_code == 200
         assert list(load_workbook(io.BytesIO(direct.content))['业务历史'].values) == rows
     assert digest(database) == before
@@ -402,7 +411,10 @@ def test_history_exports_include_records_beyond_query_limit(db, monkeypatch, tmp
     db.execute('''WITH RECURSIVE copies(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM copies WHERE n<10000)
         INSERT INTO stock_events(item_id,action,changes,snapshot,actor,created_at)
         SELECT item_id,action,changes,snapshot,actor,created_at FROM stock_events,copies WHERE id=?''', (event,))
-    conversation = chat.new_conversation(db, 'history-export-device')['conversation_id']
+    exporter, token = make_user(
+        db, username="bulk_exporter", permissions=["workflow:read", "data:export"]
+    )
+    conversation = chat.new_conversation(db, 'history-export-device', owner_user_id=exporter.id)['conversation_id']
     db.commit()
     assert len(server.history_rows(db, {'limit': 10001})) == 10000
     result = chat._run_read_tool(db, conversation, 'export_history', {}, [], server.history_rows)
@@ -414,7 +426,7 @@ def test_history_exports_include_records_beyond_query_limit(db, monkeypatch, tmp
     db.commit()
     monkeypatch.setattr(server, 'connect', lambda: connect(database))
     with TestClient(server.app) as client:
-        direct = client.get('/api/export/history', params={'limit': 1})
+        direct = client.get('/api/export/history', params={'limit': 1}, headers=auth_headers(token))
         assert direct.status_code == 200
         exported = load_workbook(io.BytesIO(direct.content), read_only=True)
         assert sum(1 for _ in exported['业务历史'].values) == 10002
@@ -426,7 +438,8 @@ def test_shared_event_stream_resumes_after_the_last_delivered_event(db, monkeypa
 
     from consumable_assistant import chat, chat_runtime, server
 
-    conversation = chat.new_conversation(db, 'desktop')['conversation_id']
+    user, token = make_user(db, username='stream_owner')
+    conversation = chat.new_conversation(db, 'desktop', owner_user_id=user.id)['conversation_id']
     ids = [chat_runtime.event(db, conversation, 'message', {'number': number}) for number in range(3)]
     db.commit()
     path = Path(db.execute('PRAGMA database_list').fetchone()[2])
@@ -436,8 +449,13 @@ def test_shared_event_stream_resumes_after_the_last_delivered_event(db, monkeypa
         return False
 
     async def read_one():
-        request = SimpleNamespace(headers={'x-device-id': 'another-phone', 'last-event-id': str(ids[1])}, is_disconnected=connected)
-        response = await server.chat_events(conversation, request, after=ids[0])
+        request = SimpleNamespace(
+            headers={'authorization': f'Bearer {token}', 'x-device-id': 'another-phone', 'last-event-id': str(ids[1])},
+            cookies={},
+            state=SimpleNamespace(),
+            is_disconnected=connected,
+        )
+        response = await server.chat_events(conversation, request, after=ids[0], user=user)
         try:
             return await anext(response.body_iterator)
         finally:
@@ -477,7 +495,8 @@ def test_shared_task_list_is_read_only_paginated_and_cross_device(db, monkeypatc
     from consumable_assistant import chat, server
 
     make_item(db)
-    conversations = [chat.new_conversation(db, 'device-first')['conversation_id'] for _ in range(3)]
+    admin_user, token = make_user(db, username='task_admin', is_admin=True)
+    conversations = [chat.new_conversation(db, 'device-first', owner_user_id=admin_user.id)['conversation_id'] for _ in range(3)]
     for index, conversation in enumerate(conversations):
         message = db.execute(
             "INSERT INTO chat_messages(conversation_id,request_id,role,content) VALUES (?,?,?,?)",
@@ -496,11 +515,12 @@ def test_shared_task_list_is_read_only_paginated_and_cross_device(db, monkeypatc
     monkeypatch.setattr(server, 'connect', lambda: connect(database))
     with TestClient(server.app) as client:
         before = database_digest(database)
-        first = client.get('/api/chat/tasks?limit=1', headers={'X-Device-ID':'device-second'}).json()
+        headers = auth_headers(token, **{'X-Device-ID': 'device-second'})
+        first = client.get('/api/chat/tasks?limit=1', headers=headers).json()
         assert first['shared'] is True
         assert [row['id'] for row in first['tasks']] == ['ui-task-2']
         assert first['tasks'][0]['title'] == '待处理实验 2'
-        second = client.get('/api/chat/tasks', params={'limit':1, 'before':first['next_before']}).json()
+        second = client.get('/api/chat/tasks', params={'limit': 1, 'before': first['next_before']}, headers=headers).json()
         assert [row['id'] for row in second['tasks']] == ['ui-task-1']
         assert second['next_before'] is None
         assert database_digest(database) == before
@@ -565,9 +585,10 @@ def test_deployment_probe_conversations_hidden_from_shared_lists(db, monkeypatch
     from consumable_assistant import chat, server
 
     monkeypatch.setattr(server, "connect", lambda: nullcontext_db(db))
-    probe = chat.new_conversation(db, "ai-check-deadbeef")["conversation_id"]
-    teacher = chat.new_conversation(db, "teacher-browser")["conversation_id"]
-    listed = server.list_chat_conversations()
+    user, _token = make_user(db, username="probe_viewer", is_admin=True)
+    probe = chat.new_conversation(db, "ai-check-deadbeef", owner_user_id=user.id)["conversation_id"]
+    teacher = chat.new_conversation(db, "teacher-browser", owner_user_id=user.id)["conversation_id"]
+    listed = server.list_chat_conversations(scope="all", user=user)
     ids = [row["id"] for row in listed["conversations"]]
     assert teacher in ids
     assert probe not in ids

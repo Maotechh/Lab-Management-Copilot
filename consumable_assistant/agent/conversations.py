@@ -27,17 +27,32 @@ class ChatMessageRequest(BaseModel):
     plan_hash: str | None = Field(default=None, max_length=64)
 
 
-def new_conversation(conn: sqlite3.Connection, device_id: str) -> dict[str, Any]:
+def new_conversation(
+    conn: sqlite3.Connection,
+    device_id: str,
+    *,
+    owner_user_id: int | None = None,
+) -> dict[str, Any]:
     if not device_id or len(device_id) > 100:
         raise ValueError("设备编号无效")
     conversation_id = uuid.uuid4().hex
     token = secrets.token_urlsafe(32)
     conn.execute(
-        "INSERT INTO chat_conversations(id,token_hash,device_id) VALUES (?,?,?)",
-        (conversation_id, hashlib.sha256(token.encode()).hexdigest(), device_id),
+        "INSERT INTO chat_conversations(id,token_hash,device_id,owner_user_id) VALUES (?,?,?,?)",
+        (
+            conversation_id,
+            hashlib.sha256(token.encode()).hexdigest(),
+            device_id,
+            owner_user_id,
+        ),
     )
     conn.commit()
-    return {"conversation_id": conversation_id, "token": token, "version": 1}
+    return {
+        "conversation_id": conversation_id,
+        "token": token,
+        "version": 1,
+        "owner_user_id": owner_user_id,
+    }
 
 
 def authorize(
@@ -288,6 +303,8 @@ def enqueue(
     request: ChatMessageRequest,
     actor: str,
     device_id: str,
+    *,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     if not request.text.strip() and not request.attachments:
         raise ValueError("请输入内容或添加附件")
@@ -335,9 +352,17 @@ def enqueue(
         )
         run_id = uuid.uuid4().hex
         conn.execute(
-            "INSERT INTO chat_runs(id,conversation_id,message_id,status,request_json,actor,device_id) "
-            "VALUES (?,?,?,'queued',?,?,?)",
-            (run_id, conversation_id, cursor.lastrowid, json_text(payload), actor, device_id),
+            "INSERT INTO chat_runs(id,conversation_id,message_id,status,request_json,actor,user_id,device_id) "
+            "VALUES (?,?,?,'queued',?,?,?,?)",
+            (
+                run_id,
+                conversation_id,
+                cursor.lastrowid,
+                json_text(payload),
+                actor,
+                user_id,
+                device_id,
+            ),
         )
         if _edits_plan(request.text):
             expire_plans(conn, conversation_id, request.message_id, through=cursor.lastrowid)

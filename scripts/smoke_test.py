@@ -139,7 +139,7 @@ def main():
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
         print(
-            "Smoke test passed: v20 single-ledger schema, original imports, intent, upload preview, loan lifecycle, inverse undo and integrity checks"
+            f"Smoke test passed: v{SCHEMA_VERSION} single-ledger schema, original imports, intent, upload preview, loan lifecycle, inverse undo and integrity checks"
         )
 
 

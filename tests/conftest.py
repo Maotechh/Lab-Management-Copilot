@@ -22,7 +22,66 @@ os.environ["CONSUMABLE_AUTO_SEED"] = "0"
 
 from consumable_assistant import ledger as stock  # noqa: E402
 from consumable_assistant import workflows as flow  # noqa: E402
+from consumable_assistant.auth import (  # noqa: E402
+    ALL_PERMISSIONS,
+    DEFAULT_USER_PERMISSIONS,
+    AuthUser,
+    create_session,
+    hash_password,
+    load_user_by_id,
+    normalize_permissions,
+)
 from consumable_assistant.database import connect, init_db  # noqa: E402
+
+
+def make_user(
+    conn,
+    username: str = "teacher",
+    display_name: str = "测试教师",
+    password: str = "TestPass123!",
+    *,
+    is_admin: bool = False,
+    permissions: list[str] | set[str] | frozenset[str] | None = None,
+    active: bool = True,
+    must_change_password: bool = False,
+    template_id: int | None = None,
+) -> tuple[AuthUser, str]:
+    resolved_perms = normalize_permissions(
+        ALL_PERMISSIONS
+        if is_admin and permissions is None
+        else (permissions if permissions is not None else DEFAULT_USER_PERMISSIONS)
+    )
+    cur = conn.execute(
+        """
+        INSERT INTO users(
+            username, display_name, password_hash, is_admin,
+            permissions_json, template_id, active, must_change_password
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            username,
+            display_name,
+            hash_password(password),
+            int(is_admin),
+            json.dumps(resolved_perms, ensure_ascii=False),
+            template_id,
+            int(active),
+            int(must_change_password),
+        ),
+    )
+    user_id = int(cur.lastrowid)
+    session_id, raw_token, _exp = create_session(
+        conn, user_id, device_id="pytest-device", ip_address="127.0.0.1"
+    )
+    conn.commit()
+    user = load_user_by_id(conn, user_id, session_id=session_id)
+    assert user is not None
+    return user, raw_token
+
+
+def auth_headers(token: str, **extra: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}", **extra}
 
 
 @pytest.fixture

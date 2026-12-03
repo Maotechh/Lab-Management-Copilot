@@ -3,10 +3,11 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 
 from .. import chat as chat_session
 from .. import ledger as stock
+from ..auth import STOCK_WRITE_PERMISSIONS, AuthUser
 from ..domain.history import (
     attach_latest_transactions,
     export_inventory_workbook,
@@ -27,6 +28,8 @@ from .deps import (
     excel_response,
     form_preview,
     get_history_rows,
+    require_any_permission,
+    require_permission,
     save_chat_attachment,
 )
 
@@ -34,13 +37,13 @@ router = APIRouter()
 
 
 @router.get("/api/stats")
-def stats():
+def stats(_user: AuthUser = Depends(require_permission("inventory:read"))):
     with db_connect() as conn:
         return get_stats(conn)
 
 
 @router.get("/api/rooms")
-def rooms():
+def rooms(_user: AuthUser = Depends(require_permission("inventory:read"))):
     with db_connect() as conn:
         return list_rooms_and_categories(conn)
 
@@ -57,6 +60,7 @@ def search(
     ends_at: str | None = None,
     location_code: str = "",
     missing_threshold: bool = False,
+    _user: AuthUser = Depends(require_permission("inventory:read")),
 ):
     with db_connect() as conn:
         start = stock.moment(starts_at) if starts_at else None
@@ -125,7 +129,12 @@ def search(
 
 
 @router.get("/api/items/{item_id}")
-def item(item_id: int, starts_at: str | None = None, ends_at: str | None = None):
+def item(
+    item_id: int,
+    starts_at: str | None = None,
+    ends_at: str | None = None,
+    _user: AuthUser = Depends(require_permission("inventory:read")),
+):
     with db_connect() as conn:
         start = stock.moment(starts_at) if starts_at else None
         end = stock.moment(ends_at) if ends_at else None
@@ -135,7 +144,7 @@ def item(item_id: int, starts_at: str | None = None, ends_at: str | None = None)
 
 
 @router.get("/api/alerts")
-def alerts():
+def alerts(_user: AuthUser = Depends(require_permission("inventory:read"))):
     with db_connect() as conn:
         rows = list_alerts(conn)
         states_map = {
@@ -155,7 +164,7 @@ def alerts():
 
 
 @router.get("/api/locations")
-def locations():
+def locations(_user: AuthUser = Depends(require_permission("inventory:read"))):
     with db_connect() as conn:
         rows = list_locations(conn)
         details_map = {
@@ -170,7 +179,10 @@ def locations():
 
 
 @router.post("/api/locations/preview")
-def location_preview(payload: dict):
+def location_preview(
+    payload: dict,
+    _user: AuthUser = Depends(require_permission("inventory:read")),
+):
     with db_connect() as conn:
         result = preview_location(
             conn, payload.get("lab"), payload.get("location_code")
@@ -196,15 +208,19 @@ async def location_photo(
     lab: str = Form(...),
     location_code: str = Form(...),
     version: int = Form(0),
+    user: AuthUser = Depends(require_permission("location:write")),
 ):
     del version
     with db_connect() as conn:
         conversation_id = request.headers.get("x-conversation-id")
         if conversation_id:
-            chat_authorize(conn, conversation_id, request)
+            chat_authorize(conn, conversation_id, request, user=user)
         else:
+            raw_dev = request.headers.get("x-device-id", "").strip() or "web"
             conversation_id = chat_session.new_conversation(
-                conn, request.headers.get("x-device-id", "")
+                conn,
+                f"form-preview-{raw_dev}"[:100],
+                owner_user_id=user.id,
             )["conversation_id"]
         attachment = await save_chat_attachment(conn, conversation_id, file)
     with db_connect() as conn:
@@ -218,11 +234,16 @@ async def location_photo(
             },
             request,
             conversation_id,
+            user=user,
         )
 
 
 @router.post("/api/locations/delete")
-def archive_location_route(payload: dict, request: Request):
+def archive_location_route(
+    payload: dict,
+    request: Request,
+    user: AuthUser = Depends(require_permission("location:write")),
+):
     if not payload.get("confirmed"):
         raise ValueError("请确认停用位置")
     with db_connect() as conn:
@@ -235,11 +256,16 @@ def archive_location_route(payload: dict, request: Request):
                 "note": payload.get("note") or "停用位置",
             },
             request,
+            user=user,
         )
 
 
 @router.post("/api/locations/move")
-def move_location_route(payload: dict, request: Request):
+def move_location_route(
+    payload: dict,
+    request: Request,
+    user: AuthUser = Depends(require_permission("location:write")),
+):
     with db_connect() as conn:
         rows = preview_location(
             conn, payload.get("source_lab"), payload.get("source_location")
@@ -277,11 +303,16 @@ def move_location_route(payload: dict, request: Request):
                 },
             }
         )
-        return form_preview(conn, "mixed", {"operations": operations}, request)
+        return form_preview(
+            conn, "mixed", {"operations": operations}, request, user=user
+        )
 
 
 @router.post("/api/transactions/preview")
-def transaction_preview(payload: dict):
+def transaction_preview(
+    payload: dict,
+    _user: AuthUser = Depends(require_any_permission(*STOCK_WRITE_PERMISSIONS)),
+):
     from ..genai import AIUnavailable
 
     message = str(payload.get("text") or "").strip()
@@ -295,14 +326,20 @@ def transaction_preview(payload: dict):
 
 
 @router.get("/api/transactions")
-def history(request: Request):
+def history(
+    request: Request,
+    _user: AuthUser = Depends(require_permission("workflow:read")),
+):
     history_fn = get_history_rows()
     with db_connect() as conn:
         return {"rows": history_fn(conn, dict(request.query_params))}
 
 
 @router.get("/api/export/history")
-def export_history(request: Request):
+def export_history(
+    request: Request,
+    _user: AuthUser = Depends(require_permission("workflow:read", "data:export")),
+):
     from ..exports import history_workbook
 
     history_fn = get_history_rows()
@@ -313,7 +350,12 @@ def export_history(request: Request):
 
 
 @router.get("/api/export/inventory")
-def export_inventory(q: str = "", category: str = "", lab: str = ""):
+def export_inventory(
+    q: str = "",
+    category: str = "",
+    lab: str = "",
+    _user: AuthUser = Depends(require_permission("inventory:read", "data:export")),
+):
     with db_connect() as conn:
         return excel_response(
             export_inventory_workbook(

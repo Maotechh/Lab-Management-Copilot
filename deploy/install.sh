@@ -199,14 +199,12 @@ systemctl enable consumable-assistant consumable-notifications consumable-dsh co
 systemctl restart consumable-analysis consumable-dsh
 curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8766/health > "$release_backup/health-dsh.json"
 systemctl restart consumable-assistant
-curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/stats > "$release_backup/health-stats.json"
-curl --fail --silent --show-error --max-time 120 -X POST http://127.0.0.1:8000/api/ai/check > "$release_backup/health-ai.json"
-"$python_bin" -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"] == "available", "School model unavailable"' "$release_backup/health-ai.json"
-"$python_bin" "$release_dir/scripts/verify_school_chat.py" "$state_dir/consumables.db" > "$release_backup/health-school-chat.json"
+curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health > "$release_backup/health-app.json"
+runuser -u "$service_user" -- "$python_bin" "$release_dir/scripts/verify_school_chat.py" "$state_dir/consumables.db" > "$release_backup/health-school-chat.json"
 "$python_bin" "$release_dir/scripts/verify_analysis_sandbox.py" --report "$release_backup/analysis-verification.json"
 systemctl restart consumable-notifications
 systemctl reload-or-restart nginx
-curl --fail --silent --show-error --cacert /etc/lab-management-tls/lab-root-ca.crt https://10.15.21.115/api/stats > "$release_backup/health-https.json"
+curl --fail --silent --show-error --cacert /etc/lab-management-tls/lab-root-ca.crt https://10.15.21.115/api/health > "$release_backup/health-https.json"
 if [[ -f /etc/lab-management-autoupdate/config.json ]]; then
     bash "$release_dir/deploy/install-autoupdate.sh"
 fi

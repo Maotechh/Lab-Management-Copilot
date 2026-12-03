@@ -22,10 +22,13 @@ INVARIANT_TABLES = (
     "stock_counts",
     "location_details",
     "operation_requests",
-    "chat_messages",
-    "chat_attachments",
     "preparations",
     "preparation_revisions",
+)
+
+CHAT_INVARIANT_TABLES = (
+    "chat_messages",
+    "chat_attachments",
 )
 
 TRACKED_TABLES = (
@@ -34,6 +37,7 @@ TRACKED_TABLES = (
     "purchase_orders",
     "purchase_receipts",
     *INVARIANT_TABLES,
+    *CHAT_INVARIANT_TABLES,
     *OBSOLETE_TABLES,
 )
 
@@ -153,7 +157,12 @@ def migrate(path: Path) -> dict:
 
         preserved = {}
         invariant_broken = False
-        for table in INVARIANT_TABLES:
+        invariant_candidates = (
+            (*INVARIANT_TABLES, *CHAT_INVARIANT_TABLES)
+            if prior_version >= SCHEMA_VERSION
+            else INVARIANT_TABLES
+        )
+        for table in invariant_candidates:
             if table in before and table in after:
                 cols = before[table]["columns"]
                 if table == "preparations" and had_demands:
@@ -170,6 +179,12 @@ def migrate(path: Path) -> dict:
                         or preserved[table]["hash"] != before[table]["hash"]
                     ):
                         invariant_broken = True
+
+        unauth_chats_left = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM chat_conversations WHERE owner_user_id IS NULL"
+            ).fetchone()[0]
+        )
 
         already_v20_broken = False
         if prior_version >= SCHEMA_VERSION and not any(
@@ -198,6 +213,7 @@ def migrate(path: Path) -> dict:
             or after["purchase_receipts"]["count"] != expected_receipts
             or invariant_broken
             or already_v20_broken
+            or unauth_chats_left > 0
         ):
             raise RuntimeError("Migration preservation check failed")
 

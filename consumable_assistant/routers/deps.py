@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from fastapi import Request, Response, UploadFile
+from fastapi import Depends, Request, Response, UploadFile
 
 from .. import ledger as stock
 from ..agent.runtime import (
@@ -29,6 +29,17 @@ from ..agent.tasks import (
     _validate_record_references as validate_record_references,
 )
 from ..agent.tools import json_text
+from ..auth import (
+    AuthenticationRequiredError,
+    AuthUser,
+    PermissionDeniedError,
+    can_access_conversation,
+    check_operation_permissions,
+    ensure_any_permission,
+    ensure_permission,
+    extract_request_token,
+    resolve_session_user,
+)
 from ..domain.history import ACTION_LABELS, save_upload_to_temp
 from ..settings import CHAT_UPLOAD_DIR
 
@@ -86,27 +97,103 @@ def get_history_rows():
     return server.history_rows
 
 
+def client_ip(request: Request) -> str:
+    host = request.client.host if request.client else ""
+    if host in ("127.0.0.1", "::1", "testclient"):
+        forwarded = request.headers.get("x-real-ip", "").strip()
+        if forwarded:
+            return forwarded[:100]
+    return host[:100]
+
+
+def is_secure_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    host = request.client.host if request.client else ""
+    if host in ("127.0.0.1", "::1"):
+        return request.headers.get("x-forwarded-proto", "").strip().lower() == "https"
+    return False
+
+
+def optional_user(request: Request) -> AuthUser | None:
+    if hasattr(request.state, "auth_user"):
+        return request.state.auth_user
+    token = extract_request_token(request)
+    if not token:
+        request.state.auth_user = None
+        return None
+    with db_connect() as conn:
+        user = resolve_session_user(conn, token)
+    request.state.auth_user = user
+    return user
+
+
+def require_user(request: Request) -> AuthUser:
+    user = optional_user(request)
+    if user is None:
+        raise AuthenticationRequiredError()
+    return user
+
+
+def require_permission(*codes: str):
+    def _dependency(user: AuthUser = Depends(require_user)) -> AuthUser:
+        ensure_permission(user, *codes)
+        return user
+
+    return _dependency
+
+
+def require_any_permission(*codes: str):
+    def _dependency(user: AuthUser = Depends(require_user)) -> AuthUser:
+        ensure_any_permission(user, *codes)
+        return user
+
+    return _dependency
+
+
 def actor_name(request: Request) -> str:
+    user = optional_user(request)
+    if user is not None:
+        return user.display_name
     return unquote(request.headers.get("x-actor", ""))
 
 
-def chat_authorize(conn: sqlite3.Connection, conversation_id: str, request: Request):
-    return chat_authorize_token(
+def chat_authorize(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    request: Request,
+    user: AuthUser | None = None,
+):
+    current_user = user or require_user(request)
+    row = chat_authorize_token(
         conn,
         conversation_id,
         request.headers.get("x-chat-token", ""),
         request.headers.get("x-device-id", ""),
     )
+    if not can_access_conversation(current_user, row):
+        raise PermissionDeniedError(["admin:users"], "无权访问其他账号的对话记录")
+    return row
 
 
-def mutation(request: Request, conn: sqlite3.Connection, payload: dict[str, Any], fn):
+def mutation(
+    request: Request,
+    conn: sqlite3.Connection,
+    payload: dict[str, Any],
+    fn,
+    *,
+    user: AuthUser | None = None,
+):
+    current_user = user or require_user(request)
+    device_id = request.headers.get("x-device-id", "").strip() or "web"
     return stock.write(
         conn,
         request.headers.get("x-request-id", ""),
-        actor_name(request),
-        request.headers.get("x-device-id", ""),
+        current_user.display_name,
+        device_id,
         {"path": request.url.path, "payload": payload},
         fn,
+        actor_user_id=current_user.id,
     )
 
 
@@ -214,14 +301,17 @@ def form_preview(
     conversation_id: str | None = None,
     *,
     checklist_source: bool = False,
+    user: AuthUser | None = None,
 ) -> dict[str, Any]:
+    current_user = user or require_user(request)
+    check_operation_permissions(conn, kind, payload, current_user)
     request_id = request.headers.get("x-request-id", "")
     if not 8 <= len(request_id) <= 100:
         raise ValueError("请使用有效请求编号生成预览")
     digest = hashlib.sha256(
         json_text({"kind": kind, "payload": payload}).encode()
     ).hexdigest()
-    device_id = request.headers.get("x-device-id", "")
+    device_id = request.headers.get("x-device-id", "").strip() or "web"
     dispatch_fn = get_dispatch()
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -230,8 +320,14 @@ def form_preview(
             (request_id, device_id),
         ).fetchone()
         if old:
-            if old["request_hash"] != digest:
+            if old["request_hash"] != digest or old["actor"] != current_user.display_name:
                 raise stock.Conflict("此请求编号已用于不同内容")
+            conv_row = conn.execute(
+                "SELECT * FROM chat_conversations WHERE id=?",
+                (old["conversation_id"],),
+            ).fetchone()
+            if conv_row and not can_access_conversation(current_user, conv_row):
+                raise PermissionDeniedError(["admin:users"], "无权访问其他账号的对话记录")
             saved = conn.execute(
                 """
                 SELECT result_json FROM chat_messages
@@ -255,10 +351,14 @@ def form_preview(
 
         conversation_id = conversation_id or request.headers.get("x-conversation-id")
         if conversation_id:
-            chat_authorize(conn, conversation_id, request)
+            chat_authorize(conn, conversation_id, request, user=current_user)
         else:
             conn.commit()
-            conversation_id = new_conversation(conn, device_id)["conversation_id"]
+            conversation_id = new_conversation(
+                conn,
+                f"form-preview-{device_id}"[:100],
+                owner_user_id=current_user.id,
+            )["conversation_id"]
             conn.execute("BEGIN IMMEDIATE")
 
         if checklist_source:
@@ -268,7 +368,7 @@ def form_preview(
                 kind,
                 {"preview_id": payload["preview_id"]},
             )
-        actor = actor_name(request)
+        actor = current_user.display_name
         expire_plans(conn, conversation_id, request_id)
         operation_label = (
             ACTION_LABELS.get(str(payload.get("action", "")), "库存变更")
@@ -306,6 +406,7 @@ def form_preview(
             dispatch_fn,
             actor,
             validate_references=False,
+            initiator_user_id=current_user.id,
         )
         result["conversation_id"] = conversation_id
         save_assistant_message(conn, conversation_id, request_id, result)

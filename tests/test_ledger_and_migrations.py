@@ -641,19 +641,30 @@ def test_spec_constraints_survive_model_omission(db, monkeypatch):
 
 
 def test_api_requires_request_identity_and_retries(db, monkeypatch):
+    from conftest import auth_headers, make_user
+
     from consumable_assistant import server
 
     path = Path(db.execute("PRAGMA database_list").fetchone()[2])
     item = make_item(db)
+    _user, token = make_user(db, username="retry_teacher", display_name="teacher")
     monkeypatch.setattr(server, "connect", lambda: connect(path))
     with TestClient(server.app) as client:
         payload = {"item_id": item, "version": 1, "action": "consume", "quantity": "10"}
-        assert client.post("/api/actions/stock", json=payload).status_code == 400
-        headers = {
-            "X-Request-ID": uuid.uuid4().hex,
-            "X-Actor": "teacher",
-            "X-Device-ID": "device",
-        }
+        assert client.post("/api/actions/stock", json=payload).status_code == 401
+        assert (
+            client.post(
+                "/api/actions/stock", json=payload, headers=auth_headers(token)
+            ).status_code
+            == 400
+        )
+        headers = auth_headers(
+            token,
+            **{
+                "X-Request-ID": uuid.uuid4().hex,
+                "X-Device-ID": "device",
+            },
+        )
         response = client.post("/api/actions/stock", json=payload, headers=headers)
         assert response.status_code == 200, response.text
         assert (
@@ -671,10 +682,21 @@ def test_api_requires_request_identity_and_retries(db, monkeypatch):
 
 
 def test_v4_migration_preserves_source_rows_and_expires_older_active_tasks(db):
+    from conftest import make_user
+
+    from consumable_assistant.database import SCHEMA_VERSION
     from consumable_assistant.migrations import migrate_runtime
 
+    owner, _token = make_user(db, username="migration_owner")
     conversation = __import__("consumable_assistant.chat", fromlist=["new_conversation"]).new_conversation(
-        db, "migration-device"
+        db, "migration-device", owner_user_id=owner.id
+    )
+    legacy_unauth = __import__("consumable_assistant.chat", fromlist=["new_conversation"]).new_conversation(
+        db, "legacy-unauth-device"
+    )
+    db.execute(
+        "INSERT INTO chat_messages(conversation_id,request_id,role,content) VALUES (?,?,?,?)",
+        (legacy_unauth["conversation_id"], "unauth-msg", "user", "无登录测试对话"),
     )
     message_ids = []
     for request_id in ("migration-old", "migration-new"):
@@ -702,10 +724,15 @@ def test_v4_migration_preserves_source_rows_and_expires_older_active_tasks(db):
             ),
         )
     db.execute("DROP TABLE chat_task_events")
-    db.execute("DELETE FROM schema_migrations WHERE version=20")
+    db.execute("DELETE FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,))
     db.execute("CREATE UNIQUE INDEX legacy_source_rows_hash ON source_rows(row_hash)")
     db.commit()
-    migrate_runtime(db)
+    report = migrate_runtime(db)
+    assert report["purged_conversations"] == 1
+    assert not db.execute(
+        "SELECT 1 FROM chat_conversations WHERE id=?",
+        (legacy_unauth["conversation_id"],),
+    ).fetchone()
     statuses = {
         row["id"]: row["status"]
         for row in db.execute("SELECT id,status FROM chat_tasks WHERE id LIKE 'migration-task-%'")

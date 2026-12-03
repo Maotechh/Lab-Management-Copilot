@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .. import ledger as stock
+from ..auth import AuthUser, check_operation_permissions
 from ..chat_contracts import validate_payload
 from ..domain.dispatcher import (
     context_hash as _context_hash,
@@ -201,6 +202,7 @@ def _business_task(
     actor: str,
     *,
     validate_references: bool = True,
+    initiator_user_id: int | None = None,
 ) -> dict[str, Any]:
     kind = str(arguments.get("kind") or "")
     payload = arguments.get("payload")
@@ -278,7 +280,10 @@ def _business_task(
         ),
     )
     _record_task_event(conn, task_id, None, "pending_confirmation", "created", request_id)
-    conn.execute("UPDATE chat_tasks SET initiator=? WHERE id=?", (actor, task_id))
+    conn.execute(
+        "UPDATE chat_tasks SET initiator=?, initiator_user_id=? WHERE id=?",
+        (actor, initiator_user_id, task_id),
+    )
     return {
         "reply": "已按当前数据生成预览。请核对物品、位置、数量和状态，再确认执行。",
         "status": "pending_confirmation",
@@ -297,6 +302,8 @@ def prepare_transaction_task(
     actor: str,
     dispatch_fn,
     expected_plan_hash: str | None = None,
+    *,
+    user: AuthUser | None = None,
 ) -> dict[str, Any]:
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
@@ -367,6 +374,8 @@ def prepare_transaction_task(
         raise ValueError("操作条目与原始库存预览不匹配")
     kind = "bulk" if len(prepared) > 1 else "stock"
     payload: dict[str, Any] = {"operations": prepared} if kind == "bulk" else prepared[0]
+    if user is not None:
+        check_operation_permissions(conn, kind, payload, user)
     summary = _preview_dispatch(conn, kind, payload, actor, dispatch_fn)
     body = {"kind": kind, "payload": payload, "context_hash": _context_hash(conn, kind, payload)}
     digest = hashlib.sha256(json_text(body).encode()).hexdigest()
@@ -477,6 +486,7 @@ def _refresh_stale_plan(
             dispatch_fn,
             task["initiator"] or actor,
             validate_references=False,
+            initiator_user_id=task["initiator_user_id"] if "initiator_user_id" in task.keys() else None,
         )
     except ValueError as exc:
         conn.execute("ROLLBACK TO refreshed_preview")
@@ -505,9 +515,12 @@ def confirm_task(
     expected_plan_hash: str | None = None,
     run_id: str | None = None,
     record_message: bool = False,
+    *,
+    confirmer_user: AuthUser | None = None,
 ) -> dict[str, Any]:
-    if not actor.strip():
-        raise ValueError("请先登记操作人姓名，姓名尚未经身份核验")
+    effective_actor = confirmer_user.display_name if confirmer_user is not None else actor
+    if not effective_actor.strip():
+        raise ValueError("请先登录并确认操作人身份")
     if not device_id:
         raise ValueError("设备编号无效")
     conn.execute("BEGIN IMMEDIATE")
@@ -543,10 +556,18 @@ def confirm_task(
         live_digest = hashlib.sha256(json_text(live_plan).encode()).hexdigest()
         if live_digest != live["plan_hash"]:
             raise stock.Conflict("待确认内容已经变化，请重新预览")
+        if confirmer_user is not None:
+            check_operation_permissions(
+                conn, live_plan["kind"], live_plan["payload"], confirmer_user
+            )
         if live_plan.get("context_hash") and live_plan["context_hash"] != _context_hash(
             conn, live_plan["kind"], live_plan["payload"]
         ):
-            raise PlanChanged(_refresh_stale_plan(conn, live, live_plan, actor, request_id, dispatch_fn))
+            raise PlanChanged(
+                _refresh_stale_plan(
+                    conn, live, live_plan, effective_actor, request_id, dispatch_fn
+                )
+            )
         if live_plan["kind"] in {"prepare", "mixed"}:
             message = conn.execute(
                 "SELECT content FROM chat_messages WHERE id=?",
@@ -555,13 +576,15 @@ def confirm_task(
             if message:
                 check_saved_classroom_scope(conn, live_plan["kind"], live_plan["payload"], message["content"])
         dispatch_started = True
+        actor_uid = confirmer_user.id if confirmer_user is not None else None
         result = stock.write_in_transaction(
             conn,
             request_id,
-            actor,
+            effective_actor,
             device_id,
             {"path": "/api/chat/confirm", "task_id": live["id"], "plan_hash": live_digest},
-            lambda: dispatch_fn(conn, live_plan["kind"], live_plan["payload"], actor),
+            lambda: dispatch_fn(conn, live_plan["kind"], live_plan["payload"], effective_actor),
+            actor_user_id=actor_uid,
         )
         conn.execute(
             "UPDATE chat_tasks SET status='completed',request_id=?,result_json=?,updated_at=CURRENT_TIMESTAMP "
@@ -577,8 +600,8 @@ def confirm_task(
             request_id,
         )
         conn.execute(
-            "UPDATE chat_tasks SET confirmer=?,confirm_device=? WHERE id=?",
-            (actor, device_id, live["id"]),
+            "UPDATE chat_tasks SET confirmer=?,confirmer_user_id=?,confirm_device=? WHERE id=?",
+            (effective_actor, actor_uid, device_id, live["id"]),
         )
         if record_message:
             _assistant_message(

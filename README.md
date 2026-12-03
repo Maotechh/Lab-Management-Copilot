@@ -4,7 +4,7 @@
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![CI](https://github.com/Maotechh/Lab-Management-Copilot/actions/workflows/ci.yml/badge.svg)
 
-这是一个面向化学实验教学的校内耗材管理应用，使用 FastAPI、SQLite、定制 DSH 和实验室专用网页。DSH 是负责持续对话和工具调用的框架。系统无需登录，首次写入需要填写操作人姓名，姓名未经身份核验。正式访问范围为校园网和学校 VPN。
+这是一个面向化学实验教学的校内耗材管理应用，使用 FastAPI、SQLite、原生 Python Agent 与实验室专用网页。系统强制账号登录并采用细粒度权限控制（不开放自助注册，由管理员后台创建账号或套用自定义权限模板；普通账号默认仅具备库存查询、常规入库出库与 AI 对话权限，对话记录按账号隔离）。正式访问范围为校园网和学校 VPN。
 
 ## 功能
 
@@ -13,7 +13,7 @@
 - 使用实际 AI 模型识别入库、消耗、借用、归还、修正和预警设置。否定、未来计划、条件和更正必须经过校验，采购计划不会直接增加库存。
 - 保留原始行、当前库存和操作记录。
 - 可用、借出、待清洗、维修和待核对数量分别显示，支持低库存提醒及通用浏览器后台通知。
-- 所有设备共享对话、任务和完整业务预览，业务变更经一次确认后执行。
+- 按登录账号隔离个人 AI 对话与待确认计划，业务变更受服务端细粒度权限校验并经确认后执行。
 - 支持 XLS、XLSX、CSV、清单照片和直接录音。语音在校内识别，文字可修改后发送。
 - 完整实验准备按人数与组数计算、检查各位置数量、预留已有库存，并为未满足的需求建立采购草案。
 - 借用记录包含人员、用途、目标位置和预计归还时间，支持部分归还、逾期查询、清洗、维修、破损及遗失处理。
@@ -34,7 +34,12 @@ python -m pip install -r requirements.txt
 python scripts/seed_data.py
 ```
 
-3. 启动服务：
+3. 初始化首个管理员账号（也可在空库首次启动后调用一次性 `/api/auth/setup`）：
+```bash
+python scripts/manage_users.py create-admin --username admin --display-name "系统管理员"
+```
+
+4. 启动服务：
 ```bash
 uvicorn consumable_assistant.server:app --reload --host 127.0.0.1 --port 8000
 ```
@@ -68,11 +73,9 @@ python -m pip install -r requirements-dev.txt
 ruff check consumable_assistant scripts tests
 python -m pytest -q tests
 python scripts/smoke_test.py
-node --check consumable_assistant/static/app.js
-node --check consumable_assistant/static/operations.js
-node --check consumable_assistant/static/mobile.js
-node --check consumable_assistant/static/interface.js
 node --check consumable_assistant/static/theme.js
+node --check consumable_assistant/static/sw.js
+node --check consumable_assistant/static/js/main.js
 bash -n deploy/install.sh
 ```
 

@@ -13,11 +13,18 @@ from fastapi.staticfiles import StaticFiles
 from . import chat as chat_session
 from . import chat_runtime
 from . import ledger as stock
+from .auth import (
+    AuthenticationRequiredError,
+    PermissionDeniedError,
+    RateLimitExceededError,
+)
 from .database import connect, init_db, inventory_is_empty
 from .domain.dispatcher import dispatch
 from .domain.history import history_rows
 from .importer import import_all_sources
 from .routers import (
+    admin_users_router,
+    auth_router,
     chat_router,
     inventory_router,
     system_router,
@@ -113,6 +120,39 @@ async def same_origin(request: Request, call_next):
     return response
 
 
+@app.exception_handler(AuthenticationRequiredError)
+async def authentication_required_error(
+    request: Request, exc: AuthenticationRequiredError
+):
+    del request
+    return JSONResponse(
+        {"detail": str(exc), "code": "AUTH_REQUIRED"},
+        status_code=401,
+    )
+
+
+@app.exception_handler(PermissionDeniedError)
+async def permission_denied_error(request: Request, exc: PermissionDeniedError):
+    del request
+    return JSONResponse(
+        {
+            "detail": str(exc),
+            "code": "PERMISSION_DENIED",
+            "missing_permissions": exc.missing_permissions,
+        },
+        status_code=403,
+    )
+
+
+@app.exception_handler(RateLimitExceededError)
+async def rate_limit_error(request: Request, exc: RateLimitExceededError):
+    del request
+    return JSONResponse(
+        {"detail": str(exc), "code": "RATE_LIMITED"},
+        status_code=429,
+    )
+
+
 @app.exception_handler(ValueError)
 async def validation_error(request: Request, exc: ValueError):
     del request
@@ -137,6 +177,8 @@ async def database_error(request: Request, exc: sqlite3.OperationalError):
     )
 
 
+app.include_router(auth_router)
+app.include_router(admin_users_router)
 app.include_router(system_router)
 app.include_router(chat_router)
 app.include_router(inventory_router)

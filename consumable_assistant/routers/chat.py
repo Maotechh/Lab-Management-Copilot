@@ -3,17 +3,19 @@ from __future__ import annotations
 import asyncio
 from typing import Annotated
 
-from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import chat as chat_session
 from .. import chat_runtime, dsh_client
+from ..auth import AuthUser
 from .deps import (
-    actor_name,
     chat_authorize,
     db_connect,
     get_dispatch,
+    require_permission,
+    require_user,
     save_chat_attachment,
 )
 
@@ -35,31 +37,62 @@ class ChatConfirmRequest(BaseModel):
 
 
 @router.post("/api/chat/conversations")
-def create_chat_conversation(request: Request):
+def create_chat_conversation(
+    request: Request,
+    user: AuthUser = Depends(require_permission("ai:chat")),
+):
+    device_id = request.headers.get("x-device-id", "").strip() or "web"
     with db_connect() as conn:
         return chat_session.new_conversation(
-            conn, request.headers.get("x-device-id", "")
+            conn, device_id, owner_user_id=user.id
         )
 
 
 @router.get("/api/chat/conversations")
-def list_chat_conversations(before: int | None = None, limit: int = 100):
+def list_chat_conversations(
+    before: int | None = None,
+    limit: int = 100,
+    scope: str = "mine",
+    user: AuthUser = Depends(require_user),
+):
+    if not isinstance(user, AuthUser):
+        raise ValueError("需要提供已认证用户上下文")
     page_size = min(max(limit, 1), 100)
+    view_all = scope == "all" and user.has_permission("admin:users")
     with db_connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT c.rowid AS cursor, c.id, c.version, c.updated_at,
-                   (SELECT content FROM chat_messages m WHERE m.conversation_id=c.id ORDER BY m.id LIMIT 1) AS title
-            FROM chat_conversations c
-            WHERE c.device_id NOT LIKE 'ai-check-%' AND (? IS NULL OR c.rowid<?)
-            ORDER BY c.rowid DESC LIMIT ?
-            """,
-            (before, before, page_size),
-        )
+        if view_all:
+            rows = conn.execute(
+                """
+                SELECT c.rowid AS cursor, c.id, c.owner_user_id, c.version, c.updated_at,
+                       u.display_name AS owner_name,
+                       (SELECT content FROM chat_messages m WHERE m.conversation_id=c.id ORDER BY m.id LIMIT 1) AS title
+                FROM chat_conversations c
+                LEFT JOIN users u ON u.id = c.owner_user_id
+                WHERE c.device_id NOT LIKE 'ai-check-%'
+                  AND c.device_id NOT LIKE 'form-preview-%'
+                  AND (? IS NULL OR c.rowid<?)
+                ORDER BY c.rowid DESC LIMIT ?
+                """,
+                (before, before, page_size),
+            )
+        else:
+            rows = conn.execute(
+                """
+                SELECT c.rowid AS cursor, c.id, c.owner_user_id, c.version, c.updated_at,
+                       (SELECT content FROM chat_messages m WHERE m.conversation_id=c.id ORDER BY m.id LIMIT 1) AS title
+                FROM chat_conversations c
+                WHERE c.owner_user_id=?
+                  AND c.device_id NOT LIKE 'ai-check-%'
+                  AND c.device_id NOT LIKE 'form-preview-%'
+                  AND (? IS NULL OR c.rowid<?)
+                ORDER BY c.rowid DESC LIMIT ?
+                """,
+                (user.id, before, before, page_size),
+            )
         values = [dict(row) for row in rows]
         return {
             "conversations": values,
-            "shared": True,
+            "shared": view_all,
             "next_before": values[-1]["cursor"] if len(values) == page_size else None,
         }
 
@@ -70,10 +103,11 @@ def get_chat_conversation(
     request: Request,
     before: int | None = None,
     limit: int = 100,
+    user: AuthUser = Depends(require_user),
 ):
     with db_connect() as conn:
         conn.execute("BEGIN")
-        chat_authorize(conn, conversation_id, request)
+        chat_authorize(conn, conversation_id, request, user=user)
         return chat_session.conversation_view(conn, conversation_id, before, limit)
 
 
@@ -82,26 +116,35 @@ def send_chat_message(
     conversation_id: str,
     payload: chat_session.ChatMessageRequest,
     request: Request,
+    user: AuthUser = Depends(require_permission("ai:chat")),
 ):
+    device_id = request.headers.get("x-device-id", "").strip() or "web"
     with db_connect() as conn:
-        chat_authorize(conn, conversation_id, request)
+        chat_authorize(conn, conversation_id, request, user=user)
         return chat_runtime.enqueue(
             conn,
             conversation_id,
             payload,
-            actor_name(request),
-            request.headers.get("x-device-id", ""),
+            user.display_name,
+            device_id,
+            user_id=user.id,
         )
 
 
 @router.get("/api/chat/conversations/{conversation_id}/events")
-async def chat_events(conversation_id: str, request: Request, after: int = 0):
+async def chat_events(
+    conversation_id: str,
+    request: Request,
+    after: int = 0,
+    user: AuthUser = Depends(require_user),
+):
+    current_user = user if isinstance(user, AuthUser) else require_user(request)
     try:
         cursor = max(after, int(request.headers.get("last-event-id", "0")))
     except ValueError as exc:
         raise HTTPException(400, "事件编号无效") from exc
     with db_connect() as conn:
-        chat_authorize(conn, conversation_id, request)
+        chat_authorize(conn, conversation_id, request, user=current_user)
 
     async def stream():
         nonlocal cursor
@@ -134,41 +177,71 @@ async def upload_chat_attachment(
     conversation_id: str,
     request: Request,
     file: Annotated[UploadFile, File()],
+    user: AuthUser = Depends(require_permission("ai:chat")),
 ):
     with db_connect() as conn:
-        chat_authorize(conn, conversation_id, request)
+        chat_authorize(conn, conversation_id, request, user=user)
         return await save_chat_attachment(conn, conversation_id, file)
 
 
 @router.get("/api/chat/tasks")
-def list_shared_chat_tasks(before: int | None = None, limit: int = 100):
+def list_shared_chat_tasks(
+    before: int | None = None,
+    limit: int = 100,
+    scope: str | None = None,
+    user: AuthUser = Depends(require_user),
+):
     page_size = min(max(limit, 1), 100)
+    can_view_all = user.has_permission("admin:users")
+    view_all = can_view_all if scope is None else (scope == "all" and can_view_all)
     with db_connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT t.rowid AS cursor, t.id, t.conversation_id, t.status, t.kind,
-                   t.initiator, t.expires_at, t.created_at, m.content AS title
-            FROM chat_tasks t
-            JOIN chat_messages m ON m.id=t.message_id
-            JOIN chat_conversations c ON c.id=t.conversation_id
-            WHERE c.device_id NOT LIKE 'ai-check-%'
-              AND t.status IN ('awaiting_details', 'pending_confirmation')
-              AND (? IS NULL OR t.rowid<?)
-            ORDER BY t.rowid DESC LIMIT ?
-            """,
-            (before, before, page_size + 1),
-        ).fetchall()
+        if view_all:
+            rows = conn.execute(
+                """
+                SELECT t.rowid AS cursor, t.id, t.conversation_id, t.status, t.kind,
+                       t.initiator, t.expires_at, t.created_at, c.owner_user_id, m.content AS title
+                FROM chat_tasks t
+                JOIN chat_messages m ON m.id=t.message_id
+                JOIN chat_conversations c ON c.id=t.conversation_id
+                WHERE c.device_id NOT LIKE 'ai-check-%'
+                  AND c.device_id NOT LIKE 'form-preview-%'
+                  AND t.status IN ('awaiting_details', 'pending_confirmation')
+                  AND (? IS NULL OR t.rowid<?)
+                ORDER BY t.rowid DESC LIMIT ?
+                """,
+                (before, before, page_size + 1),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT t.rowid AS cursor, t.id, t.conversation_id, t.status, t.kind,
+                       t.initiator, t.expires_at, t.created_at, c.owner_user_id, m.content AS title
+                FROM chat_tasks t
+                JOIN chat_messages m ON m.id=t.message_id
+                JOIN chat_conversations c ON c.id=t.conversation_id
+                WHERE c.owner_user_id=?
+                  AND c.device_id NOT LIKE 'ai-check-%'
+                  AND c.device_id NOT LIKE 'form-preview-%'
+                  AND t.status IN ('awaiting_details', 'pending_confirmation')
+                  AND (? IS NULL OR t.rowid<?)
+                ORDER BY t.rowid DESC LIMIT ?
+                """,
+                (user.id, before, before, page_size + 1),
+            ).fetchall()
         values = [dict(row) for row in rows[:page_size]]
         return {
             "tasks": values,
-            "shared": True,
+            "shared": view_all,
             "next_before": values[-1]["cursor"] if len(rows) > page_size else None,
         }
 
 
 @router.post("/api/chat/tasks/{task_id}/prepare")
 def prepare_chat_task(
-    task_id: str, payload: ChatPrepareRequest, request: Request
+    task_id: str,
+    payload: ChatPrepareRequest,
+    request: Request,
+    user: AuthUser = Depends(require_user),
 ):
     dispatch_fn = get_dispatch()
     with db_connect() as conn:
@@ -178,15 +251,16 @@ def prepare_chat_task(
         ).fetchone()
         if not task:
             raise ValueError("聊天计划不存在")
-        chat_authorize(conn, task["conversation_id"], request)
+        chat_authorize(conn, task["conversation_id"], request, user=user)
         result = chat_session.prepare_transaction_task(
             conn,
             task["conversation_id"],
             task_id,
             payload.operations,
-            actor_name(request),
+            user.display_name,
             dispatch_fn,
             expected_plan_hash=payload.plan_hash,
+            user=user,
         )
         conn.commit()
         return result
@@ -194,9 +268,13 @@ def prepare_chat_task(
 
 @router.post("/api/chat/tasks/{task_id}/confirm")
 def confirm_chat_task(
-    task_id: str, payload: ChatConfirmRequest, request: Request
+    task_id: str,
+    payload: ChatConfirmRequest,
+    request: Request,
+    user: AuthUser = Depends(require_user),
 ):
     dispatch_fn = get_dispatch()
+    device_id = request.headers.get("x-device-id", "").strip() or "web"
     with db_connect() as conn:
         task = conn.execute(
             "SELECT * FROM chat_tasks WHERE id=?",
@@ -204,22 +282,28 @@ def confirm_chat_task(
         ).fetchone()
         if not task:
             raise ValueError("聊天计划不存在")
-        chat_authorize(conn, task["conversation_id"], request)
+        chat_authorize(conn, task["conversation_id"], request, user=user)
         result = chat_session.confirm_task(
             conn,
             task,
-            actor_name(request),
-            request.headers.get("x-device-id", ""),
+            user.display_name,
+            device_id,
             payload.request_id,
             dispatch_fn,
             expected_plan_hash=payload.plan_hash,
             record_message=True,
+            confirmer_user=user,
         )
         return {"status": "completed", "task_id": task_id, "result": result}
 
 
 @router.post("/api/chat/tasks/{task_id}/cancel")
-def cancel_chat_task(task_id: str, payload: ChatCancelRequest, request: Request):
+def cancel_chat_task(
+    task_id: str,
+    payload: ChatCancelRequest,
+    request: Request,
+    user: AuthUser = Depends(require_user),
+):
     with db_connect() as conn:
         task = conn.execute(
             "SELECT * FROM chat_tasks WHERE id=?",
@@ -227,7 +311,7 @@ def cancel_chat_task(task_id: str, payload: ChatCancelRequest, request: Request)
         ).fetchone()
         if not task:
             raise ValueError("聊天计划不存在")
-        chat_authorize(conn, task["conversation_id"], request)
+        chat_authorize(conn, task["conversation_id"], request, user=user)
         result = chat_session.cancel_task(
             conn,
             task_id,
@@ -239,7 +323,11 @@ def cancel_chat_task(task_id: str, payload: ChatCancelRequest, request: Request)
 
 
 @router.get("/api/chat/runs/{run_id}")
-def get_chat_run(run_id: str):
+def get_chat_run(
+    run_id: str,
+    request: Request,
+    user: AuthUser = Depends(require_user),
+):
     with db_connect() as conn:
         row = conn.execute(
             "SELECT * FROM chat_runs WHERE id=?",
@@ -247,28 +335,56 @@ def get_chat_run(run_id: str):
         ).fetchone()
         if not row:
             raise HTTPException(404, "运行不存在")
+        chat_authorize(conn, row["conversation_id"], request, user=user)
         return chat_runtime.run_view(row)
 
 
 @router.post("/api/chat/runs/{run_id}/cancel")
-async def cancel_chat_run(run_id: str):
+async def cancel_chat_run(
+    run_id: str,
+    request: Request,
+    user: AuthUser = Depends(require_user),
+):
     with db_connect() as conn:
+        row = conn.execute(
+            "SELECT conversation_id FROM chat_runs WHERE id=?",
+            (run_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError("运行不存在")
+        chat_authorize(conn, row["conversation_id"], request, user=user)
         return chat_runtime.cancel_run(conn, run_id)
 
 
 @router.post("/api/chat/runs/{run_id}/retry")
-def retry_chat_run(run_id: str, request: Request):
+def retry_chat_run(
+    run_id: str,
+    request: Request,
+    user: AuthUser = Depends(require_permission("ai:chat")),
+):
+    device_id = request.headers.get("x-device-id", "").strip() or "web"
     with db_connect() as conn:
+        row = conn.execute(
+            "SELECT conversation_id FROM chat_runs WHERE id=?",
+            (run_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError("运行不存在")
+        chat_authorize(conn, row["conversation_id"], request, user=user)
         return chat_runtime.retry_run(
             conn,
             run_id,
-            actor_name(request),
-            request.headers.get("x-device-id", ""),
+            user.display_name,
+            device_id,
+            user_id=user.id,
         )
 
 
 @router.post("/api/voice/transcribe")
-async def transcribe_voice(request: Request):
+async def transcribe_voice(
+    request: Request,
+    _user: AuthUser = Depends(require_permission("ai:chat")),
+):
     audio = bytearray()
     async for chunk in request.stream():
         audio.extend(chunk)

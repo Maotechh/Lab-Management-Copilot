@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 
 from .database import SCHEMA_SQL, SCHEMA_VERSION
@@ -590,6 +591,81 @@ def _upgrade_existing_aux_tables(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "chat_tool_calls", "run_id", "TEXT")
     _ensure_column(conn, "analysis_jobs", "run_id", "TEXT")
     _ensure_column(conn, "analysis_jobs", "arguments_hash", "TEXT")
+    _ensure_column(conn, "operation_requests", "actor_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")
+    _ensure_column(conn, "stock_events", "actor_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")
+    _ensure_column(conn, "chat_conversations", "owner_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")
+    _ensure_column(conn, "chat_tasks", "initiator_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")
+    _ensure_column(conn, "chat_tasks", "confirmer_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")
+    _ensure_column(conn, "chat_runs", "user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")
+
+
+def _purge_unauthenticated_conversations(conn: sqlite3.Connection) -> dict[str, int]:
+    """Delete legacy test chat conversations (owner_user_id IS NULL) and dependent records."""
+    if not _table_exists(conn, "chat_conversations"):
+        return {"purged_conversations": 0, "purged_messages": 0}
+    cols = _table_columns(conn, "chat_conversations")
+    if "owner_user_id" not in cols:
+        return {"purged_conversations": 0, "purged_messages": 0}
+
+    conv_ids = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT id FROM chat_conversations WHERE owner_user_id IS NULL"
+        ).fetchall()
+    ]
+    if not conv_ids:
+        return {"purged_conversations": 0, "purged_messages": 0}
+
+    file_paths: list[str] = []
+    for file_table in ("chat_attachments", "exported_files"):
+        if _table_exists(conn, file_table):
+            for cid in conv_ids:
+                for row in conn.execute(
+                    f"SELECT path FROM {file_table} WHERE conversation_id=?",
+                    (cid,),
+                ).fetchall():
+                    if row[0]:
+                        file_paths.append(str(row[0]))
+
+    purged_messages = 0
+    for cid in conv_ids:
+        if _table_exists(conn, "exported_files"):
+            conn.execute("DELETE FROM exported_files WHERE conversation_id=?", (cid,))
+        if _table_exists(conn, "analysis_jobs"):
+            conn.execute("DELETE FROM analysis_jobs WHERE conversation_id=?", (cid,))
+        if _table_exists(conn, "chat_events"):
+            conn.execute("DELETE FROM chat_events WHERE conversation_id=?", (cid,))
+        if _table_exists(conn, "chat_attachments"):
+            conn.execute("DELETE FROM chat_attachments WHERE conversation_id=?", (cid,))
+        if _table_exists(conn, "chat_tool_calls"):
+            conn.execute("DELETE FROM chat_tool_calls WHERE conversation_id=?", (cid,))
+        if _table_exists(conn, "chat_tasks"):
+            if _table_exists(conn, "chat_task_events"):
+                conn.execute(
+                    "DELETE FROM chat_task_events WHERE task_id IN "
+                    "(SELECT id FROM chat_tasks WHERE conversation_id=?)",
+                    (cid,),
+                )
+            conn.execute("DELETE FROM chat_tasks WHERE conversation_id=?", (cid,))
+        if _table_exists(conn, "chat_runs"):
+            conn.execute("DELETE FROM chat_runs WHERE conversation_id=?", (cid,))
+        if _table_exists(conn, "chat_messages"):
+            cur = conn.execute("DELETE FROM chat_messages WHERE conversation_id=?", (cid,))
+            purged_messages += int(cur.rowcount)
+        conn.execute("DELETE FROM chat_conversations WHERE id=?", (cid,))
+
+    for raw_path in file_paths:
+        try:
+            candidate = Path(raw_path)
+            if candidate.is_file() and not candidate.is_symlink():
+                candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return {
+        "purged_conversations": len(conv_ids),
+        "purged_messages": purged_messages,
+    }
 
 
 
@@ -682,8 +758,9 @@ def migrate(conn: sqlite3.Connection) -> dict[str, Any]:
         )
         source_count = _rebuild_source_rows(conn)
         item_count = _rebuild_inventory_items(conn)
-        _upgrade_existing_aux_tables(conn)
         _exec_schema_statements(conn, tables_only=True)
+        _upgrade_existing_aux_tables(conn)
+        purge_stats = _purge_unauthenticated_conversations(conn)
         _reconcile_chat_tasks(conn)
         migrated_tx = _migrate_legacy_transactions(conn)
         purchasing_stats = _unify_purchasing_tables(conn)
@@ -701,6 +778,7 @@ def migrate(conn: sqlite3.Connection) -> dict[str, Any]:
             "inventory_items": item_count,
             "migrated_legacy_transactions": migrated_tx,
             **purchasing_stats,
+            **purge_stats,
             "dropped_tables": dropped,
         }
         conn.execute(
@@ -725,10 +803,14 @@ def migrate(conn: sqlite3.Connection) -> dict[str, Any]:
 
     fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
     if fk_errors:
-        raise RuntimeError(f"Foreign key check failed after v20 migration: {fk_errors[:5]}")
+        raise RuntimeError(
+            f"Foreign key check failed after v{SCHEMA_VERSION} migration: {fk_errors[:5]}"
+        )
     integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
     if integrity != "ok":
-        raise RuntimeError(f"Integrity check failed after v20 migration: {integrity}")
+        raise RuntimeError(
+            f"Integrity check failed after v{SCHEMA_VERSION} migration: {integrity}"
+        )
     return report
 
 
