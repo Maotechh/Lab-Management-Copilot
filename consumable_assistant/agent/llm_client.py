@@ -146,7 +146,7 @@ def run_responses_turn(
     tools: list[dict[str, Any]] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_text_delta: Callable[[str], None] | None = None,
-    on_reasoning_delta: Callable[[str], None] | None = None,
+    on_thinking: Callable[[], None] | None = None,
     on_tool_call_delta: Callable[[str, str, str], None] | None = None,
     endpoint_url: str | None = None,
 ) -> TurnResult:
@@ -221,9 +221,10 @@ def run_responses_turn(
                     )
 
                 data_lines: list[str] = []
+                notified_thinking = False
 
                 def handle_payload(raw_data: str) -> bool:
-                    nonlocal completed
+                    nonlocal completed, notified_thinking
                     if raw_data == "[DONE]":
                         completed = True
                         return True
@@ -245,9 +246,10 @@ def run_responses_turn(
                         "response.reasoning_text.delta",
                         "response.reasoning.delta",
                     }:
-                        r_delta = event.get("delta")
-                        if isinstance(r_delta, str) and r_delta and on_reasoning_delta:
-                            on_reasoning_delta(r_delta)
+                        # Signal thinking state without exposing internal chain-of-thought text
+                        if not notified_thinking and on_thinking:
+                            notified_thinking = True
+                            on_thinking()
                     elif ev_type == "response.output_item.added":
                         item = event.get("item")
                         if isinstance(item, dict) and item.get("type") == "function_call":

@@ -419,7 +419,6 @@ def run_agent_loop(
     inputs: list[dict[str, Any]] = [_build_user_input(context_text, images)]
 
     for round_idx in range(MAX_AGENT_ROUNDS):
-        thinking_parts: list[str] = []
         reply_parts: list[str] = []
         last_stream_emit = 0.0
 
@@ -433,7 +432,6 @@ def run_agent_loop(
             reply_so_far = "".join(reply_parts)
             # Suppress raw JSON envelope previews from legacy structured fixtures
             safe_reply = "" if reply_so_far.lstrip().startswith("{") else reply_so_far
-            thinking_so_far = "".join(thinking_parts)[-1500:]
             event(
                 conn,
                 conversation_id,
@@ -442,16 +440,14 @@ def run_agent_loop(
                     "run_id": run_id,
                     "round": round_idx + 1,
                     "phase": phase,
-                    "thinking": thinking_so_far,
                     "reply": safe_reply,
                 },
             )
             conn.commit()
             last_stream_emit = now
 
-        def _on_reasoning_delta(delta: str) -> None:
-            thinking_parts.append(delta)
-            _flush_stream("thinking")
+        def _on_thinking() -> None:
+            _flush_stream("thinking", force=True)
 
         def _on_text_delta(delta: str) -> None:
             reply_parts.append(delta)
@@ -488,11 +484,11 @@ def run_agent_loop(
             tools=TOOL_DEFINITIONS,
             should_cancel=should_cancel,
             on_text_delta=_on_text_delta,
-            on_reasoning_delta=_on_reasoning_delta,
+            on_thinking=_on_thinking,
             on_tool_call_delta=_on_tool_call_delta,
         )
-        if reply_parts or thinking_parts:
-            _flush_stream("answering" if reply_parts else "thinking", force=True)
+        if reply_parts:
+            _flush_stream("answering", force=True)
         if not turn.tool_calls:
             return {"status": "completed", "reply": turn.text}
 

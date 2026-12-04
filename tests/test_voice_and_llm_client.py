@@ -95,6 +95,7 @@ def test_llm_client_streams_text_and_tool_calls_and_clears_failure_state(monkeyp
 
     args_json = json.dumps({"query": "烧杯"}, ensure_ascii=False)
     events = [
+        {"type": "response.reasoning_text.delta", "delta": "内部思维链不应暴露"},
         {
             "type": "response.output_item.added",
             "item": {"id": "fc_1", "call_id": "call_abc", "type": "function_call", "name": "inventory_search"},
@@ -116,6 +117,7 @@ def test_llm_client_streams_text_and_tool_calls_and_clears_failure_state(monkeyp
     ]
     sse_body = "".join(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n" for ev in events).encode("utf-8")
     deltas: list[str] = []
+    thinking_signals: list[bool] = []
     _mock_llm_stream(
         monkeypatch,
         lambda _req: httpx.Response(
@@ -130,9 +132,12 @@ def test_llm_client_streams_text_and_tool_calls_and_clears_failure_state(monkeyp
         inputs=[{"role": "user", "content": "查询烧杯"}],
         tools=[{"type": "function", "name": "inventory_search", "parameters": {"type": "object"}}],
         on_text_delta=deltas.append,
+        on_thinking=lambda: thinking_signals.append(True),
     )
     assert turn.text == "正在查询库存..."
+    assert "内部思维链" not in turn.text
     assert deltas == ["正在查询", "库存..."]
+    assert thinking_signals == [True]
     assert turn.tool_calls == [
         {"call_id": "call_abc", "name": "inventory_search", "arguments": args_json}
     ]

@@ -33,7 +33,6 @@ const chatState = {
   liveStream: {
     runId: null,
     phase: "",
-    thinking: "",
     reply: "",
     steps: [],
   },
@@ -51,7 +50,6 @@ function resetLiveStream(runId = null, initialSteps = []) {
   chatState.liveStream = {
     runId,
     phase: "",
-    thinking: "",
     reply: "",
     steps: initialSteps.map((s) => ({ ...s })),
   };
@@ -529,9 +527,6 @@ function connectConversationEvents(conversationId) {
         chatState.liveStream.runId = data.run_id;
       }
       if (data.phase) chatState.liveStream.phase = data.phase;
-      if (typeof data.thinking === "string" && data.thinking) {
-        chatState.liveStream.thinking = data.thinking;
-      }
       if (typeof data.reply === "string") {
         chatState.liveStream.reply = data.reply;
       }
@@ -894,29 +889,23 @@ function renderRunStatus(scrollIfNearEnd = false) {
     scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 160;
 
   const steps = chatState.liveStream.steps || [];
-  const thinking = chatState.liveStream.thinking || "";
   const liveReply = chatState.liveStream.reply || "";
   const runningStep = [...steps].reverse().find((s) => s.status === "running");
 
-  let statusHeadline = "正在思考并分析问题…";
+  let statusHeadline = "Thinking…";
   if (activeRun?.cancel_requested) {
     statusHeadline = "正在取消当前运行…";
-  } else if (activeRun?.status === "queued") {
-    statusHeadline = "已加入队列，等待处理…";
   } else if (runningStep) {
-    statusHeadline = `正在${runningStep.label}${runningStep.query_summary ? `（${runningStep.query_summary}）` : ""}…`;
+    statusHeadline = `Thinking · ${runningStep.label}${runningStep.query_summary ? `（${runningStep.query_summary}）` : ""}…`;
   } else if (liveReply) {
-    statusHeadline = "正在流式生成回复…";
-  } else if (steps.length > 0) {
-    statusHeadline = "工具结果已返回，正在整理答复…";
+    statusHeadline = "正在生成回复…";
   }
 
   const processOpenBlock =
-    steps.length > 0 || thinking
+    steps.length > 0
       ? `<details class="chat-tool-process" open>
-           <summary>${steps.length > 0 ? `思考与工具调用摘要（已执行 ${steps.length} 步）` : "思考推理过程"}</summary>
+           <summary>工具调用摘要（已执行 ${steps.length} 步）</summary>
            <div class="chat-tool-details">
-             ${thinking ? `<div class="thinking-stream-quote">${esc(thinking)}</div>` : ""}
              ${renderToolStepsListHtml(steps)}
            </div>
          </details>`
