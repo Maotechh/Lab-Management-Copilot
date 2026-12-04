@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .. import ledger as stock
 from .tasks import _edits_plan, _record_task_event, event
+from .tool_summaries import summarize_tool_call
 from .tools import _attachments, context_stock_rows, json_text
 
 MAX_MESSAGE_LENGTH = 10000
@@ -154,13 +155,15 @@ def _conversation_view(
         if run["status"] in {"queued", "running", "failed", "cancelled"}
     ][:8]
     activities = []
+    tool_steps = []
     if active_ids:
         placeholders = ",".join("?" for _ in active_ids)
         for row in conn.execute(
-            f"SELECT id,run_id,name,result_json,created_at FROM chat_tool_calls "
+            f"SELECT id,run_id,name,arguments_json,result_json,created_at FROM chat_tool_calls "
             f"WHERE conversation_id=? AND run_id IN ({placeholders}) ORDER BY id DESC LIMIT 40",
             (conversation_id, *active_ids),
         ):
+            args_obj = json.loads(row["arguments_json"] or "{}")
             result = json.loads(row["result_json"] or "{}")
             activities.append(
                 {
@@ -171,7 +174,18 @@ def _conversation_view(
                     "error": result.get("error"),
                 }
             )
+            summary = summarize_tool_call(row["name"], args_obj, result)
+            tool_steps.append(
+                {
+                    "id": row["id"],
+                    "run_id": row["run_id"],
+                    "status": "error" if result.get("error") else "done",
+                    "created_at": row["created_at"],
+                    **summary,
+                }
+            )
         activities.reverse()
+        tool_steps.reverse()
     attachments = [
         dict(row)
         for row in conn.execute(
@@ -189,6 +203,7 @@ def _conversation_view(
         "tasks": tasks,
         "runs": runs,
         "activities": activities,
+        "tool_steps": tool_steps,
         "attachments": attachments,
         "last_event_id": last_event,
         "next_before": messages[0]["id"] if has_more else None,

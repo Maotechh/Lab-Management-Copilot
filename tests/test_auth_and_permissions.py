@@ -14,23 +14,17 @@ from consumable_assistant import ledger as stock
 from consumable_assistant.database import connect
 
 
-def test_initial_setup_once_and_unauthenticated_endpoints_blocked(db, monkeypatch):
+def test_setup_route_removed_and_unauthenticated_endpoints_blocked(db, monkeypatch):
     path = Path(db.execute("PRAGMA database_list").fetchone()[2])
     monkeypatch.setattr(server, "connect", lambda: connect(path))
 
     with TestClient(server.app) as client:
-        # Public endpoints remain accessible
+        # Public endpoints remain accessible without exposing any web setup flow
         assert client.get("/api/health").status_code == 200
         status = client.get("/api/auth/status").json()
-        assert status == {"authenticated": False, "needs_setup": True, "user": None}
+        assert status == {"authenticated": False, "user": None}
 
-        # Business endpoints require authentication
-        unauth = client.get("/api/items/search")
-        assert unauth.status_code == 401
-        assert unauth.json()["code"] == "AUTH_REQUIRED"
-        assert client.get("/api/config").status_code == 401
-
-        # First-time bootstrap creates super-admin and sets session cookie
+        # Web setup bootstrap endpoint is removed (no self-registration or empty-DB web claim)
         setup = client.post(
             "/api/auth/setup",
             json={
@@ -39,30 +33,62 @@ def test_initial_setup_once_and_unauthenticated_endpoints_blocked(db, monkeypatc
                 "password": "AdminPassword123!",
             },
         )
-        assert setup.status_code == 200, setup.text
-        body = setup.json()
-        assert body["user"]["is_admin"] is True
-        assert body["user"]["display_name"] == "系统管理员"
+        assert setup.status_code in {404, 405}
+
+        # Business endpoints require authentication
+        unauth = client.get("/api/items/search")
+        assert unauth.status_code == 401
+        assert unauth.json()["code"] == "AUTH_REQUIRED"
+        assert client.get("/api/config").status_code == 401
+
+        # Out-of-band provisioned admin can log in and log out cleanly
+        make_user(
+            db,
+            username="root_admin",
+            display_name="系统管理员",
+            password="AdminPassword123!",
+            is_admin=True,
+        )
+        login_res = client.post(
+            "/api/auth/login",
+            json={"username": "root_admin", "password": "AdminPassword123!"},
+        )
+        assert login_res.status_code == 200, login_res.text
+        assert login_res.json()["user"]["is_admin"] is True
 
         authed_status = client.get("/api/auth/status").json()
         assert authed_status["authenticated"] is True
-        assert authed_status["needs_setup"] is False
+        assert "needs_setup" not in authed_status
 
-        # Second bootstrap attempt is permanently rejected (no self-registration)
-        second = client.post(
-            "/api/auth/setup",
-            json={
-                "username": "attacker",
-                "display_name": "攻击者",
-                "password": "AdminPassword123!",
-            },
-        )
-        assert second.status_code == 403
-        assert second.json()["code"] == "PERMISSION_DENIED"
-
-        # Logout clears session and blocks subsequent requests
         assert client.post("/api/auth/logout").status_code == 200
         assert client.get("/api/items/search").status_code == 401
+
+
+def test_super_admin_cannot_demote_other_super_admin(db, monkeypatch):
+    path = Path(db.execute("PRAGMA database_list").fetchone()[2])
+    monkeypatch.setattr(server, "connect", lambda: connect(path))
+    _admin_a, token_a = make_user(db, username="super_a", display_name="超管甲", is_admin=True)
+    admin_b, _token_b = make_user(db, username="super_b", display_name="超管乙", is_admin=True)
+    normal_u, _token_u = make_user(db, username="teacher_u", display_name="普通老师", is_admin=False)
+
+    with TestClient(server.app) as client:
+        # Super admin CAN promote a normal user to super admin
+        promote = client.patch(
+            f"/api/admin/users/{normal_u.id}",
+            headers=auth_headers(token_a),
+            json={"is_admin": True},
+        )
+        assert promote.status_code == 200
+        assert promote.json()["user"]["is_admin"] is True
+
+        # Super admin CANNOT revoke another super admin's super-admin privilege
+        demote_peer = client.patch(
+            f"/api/admin/users/{admin_b.id}",
+            headers=auth_headers(token_a),
+            json={"is_admin": False},
+        )
+        assert demote_peer.status_code == 403
+        assert "不能取消其他超级管理员" in demote_peer.json()["detail"]
 
 
 def test_login_rate_limit_password_change_and_session_revocation(db, monkeypatch):

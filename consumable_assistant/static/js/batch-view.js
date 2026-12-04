@@ -45,6 +45,11 @@ export function mountBatchView() {
   const root = $("#view-batch");
   if (!root) return;
   root.innerHTML = `
+    <div class="page-intro">
+      <span class="eyebrow">库房与台账维护</span>
+      <h2>批量库存与柜位维护</h2>
+      <p>导入 Excel/CSV 实盘或新购表、多选批量修改库存、管理房间与柜位照片以及回滚上传批次。</p>
+    </div>
     <div id="batchSubtabs" class="subtabs"></div>
     <div id="batchTabBody"></div>
   `;

@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#ffffff">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="耗材助手">
-  <title>耗材助手 · 实验室管理系统</title>
+  <title>耗材助手 · 实验室管理</title>
   <link rel="icon" href="/static/icon-192.png">
   <link rel="apple-touch-icon" href="/static/icon-192.png">
   <link rel="manifest" href="/static/manifest.webmanifest">
@@ -16,28 +16,19 @@
   <link rel="stylesheet" href="/static/dsh/corner-shape.css">
   <link rel="stylesheet" href="/static/dsh/scrollbar.css">
   <link rel="stylesheet" href="/static/dsh/markdown.css">
-  <link rel="stylesheet" href="/static/styles.css">
   <link rel="stylesheet" href="/static/business.css">
+  <link rel="stylesheet" href="/static/styles.css">
 </head>
-<body>
+<body data-page="inventory">
   <script src="/static/theme.js"></script>
   <a href="#mainContent" class="skip-link">跳转至主要内容</a>
 
-  <!-- 启动加载态 -->
-  <div id="bootLoader" class="boot-screen" role="status" aria-live="polite">
-    <div class="boot-spinner"></div>
-    <p>正在连接实验室管理系统…</p>
-  </div>
-
-  <!-- 认证屏（首次初始化管理员 / 账号密码登录） -->
+  <!-- 登录认证视图（未登录展示，无公开注册与空账号引导） -->
   <main id="authScreen" class="auth-screen" hidden>
     <header class="auth-topbar">
-      <div class="brand-mark">
-        <span class="brand-icon"><i data-lucide="flask-conical" aria-hidden="true"></i></span>
-        <div>
-          <strong>耗材智能管理助手</strong>
-          <small>化学实验教学中心 · 校内管理系统</small>
-        </div>
+      <div class="brand">
+        <i data-lucide="flask-conical" aria-hidden="true"></i>
+        <span>耗材助手 · 实验室管理</span>
       </div>
       <button type="button" id="authThemeBtn" class="quiet" title="切换明暗外观">
         <i data-lucide="sun-moon" class="icon-sm" aria-hidden="true"></i>
@@ -49,256 +40,264 @@
     </div>
   </main>
 
-  <!-- 已登录主工作区 -->
-  <div id="appFrame" class="app-frame" hidden>
-    <div id="mobileDrawerBackdrop" class="drawer-backdrop" hidden></div>
-
-    <aside id="sidebar" class="sidebar" aria-label="系统主导航">
-      <div class="sidebar-brand-row">
+  <!-- 已登录主工作区（沿用原版 DSH 壳体结构与样式） -->
+  <div class="app-frame" id="appFrame" hidden>
+    <aside class="sidebar" id="sidebar" aria-label="导航与个人对话">
+      <div class="logo-row">
         <a class="brand" href="/?tab=inventory" id="brandHomeLink">
-          <span class="brand-icon-sm"><i data-lucide="flask-conical" aria-hidden="true"></i></span>
-          <span class="brand-text">耗材助手</span>
+          <i data-lucide="flask-conical" aria-hidden="true"></i>
+          <span>耗材助手</span>
         </a>
-        <button type="button" id="collapseSidebarBtn" class="icon-only quiet" aria-label="折叠侧边栏" title="折叠侧边栏">
-          <i data-lucide="panel-left-close" class="icon-sm" aria-hidden="true"></i>
+        <button type="button" id="collapseSidebarBtn" class="icon-only quiet" aria-label="折叠导航" title="折叠导航">
+          <svg aria-hidden="true"><use href="/static/dsh/icons.svg#panel-left-outline"/></svg>
         </button>
       </div>
 
+      <button id="newChatBtn" type="button" class="new-conversation" title="新建对话" hidden>
+        <svg aria-hidden="true"><use href="/static/dsh/icons.svg#new-chat-outline"/></svg>
+        <span>新建对话</span>
+        <kbd>⌘ K</kbd>
+      </button>
+
       <div class="sidebar-scroll">
-        <nav id="primaryNav" class="primary-nav" aria-label="功能模块">
-          <button type="button" class="nav-item" id="navInventory" data-module="inventory" hidden>
-            <i data-lucide="package-search" aria-hidden="true"></i>
+        <nav id="primaryNav" class="primary-nav" aria-label="主要导航">
+          <button type="button" class="tab" id="navInventory" data-module="inventory" title="库存与出入库" hidden>
+            <svg aria-hidden="true"><use href="/static/dsh/icons.svg#search-outline"/></svg>
             <span>库存与出入库</span>
           </button>
-          <button type="button" class="nav-item" id="navChat" data-module="chat" hidden>
-            <i data-lucide="sparkles" aria-hidden="true"></i>
+          <button type="button" class="tab" id="navChat" data-module="chat" title="AI 助手" hidden>
+            <i data-lucide="message-circle" aria-hidden="true"></i>
             <span>AI 助手</span>
           </button>
-          <button type="button" class="nav-item" id="navWorkflows" data-module="workflows" hidden>
-            <i data-lucide="clipboard-list" aria-hidden="true"></i>
+          <button type="button" class="tab" id="navWorkflows" data-module="workflows" title="业务单据与流水" hidden>
+            <i data-lucide="list-todo" aria-hidden="true"></i>
             <span>业务单据与流水</span>
           </button>
-          <button type="button" class="nav-item" id="navBatch" data-module="batch" hidden>
-            <i data-lucide="layers" aria-hidden="true"></i>
+          <button type="button" class="tab" id="navBatch" data-module="batch" title="批量库存与柜位" hidden>
+            <svg aria-hidden="true"><use href="/static/dsh/icons.svg#layers-outline"/></svg>
             <span>批量库存与柜位</span>
           </button>
-          <button type="button" class="nav-item" id="navAdmin" data-module="admin" hidden>
+          <button type="button" class="tab" id="navAdmin" data-module="admin" title="账号与权限" hidden>
             <i data-lucide="shield-check" aria-hidden="true"></i>
             <span>账号与权限</span>
           </button>
         </nav>
 
-        <!-- 仅在 AI 助手模块激活时展开的个人对话历史区 -->
-        <section id="chatSidebarSection" class="chat-sidebar-section" hidden>
-          <div class="chat-sidebar-header">
-            <span class="section-caption" id="chatListHeading">我的对话</span>
-            <button type="button" id="newChatBtn" class="primary-soft-btn" title="新建对话 (Ctrl+K)">
-              <i data-lucide="plus" class="icon-sm" aria-hidden="true"></i>
-              <span>新对话</span>
-            </button>
+        <section id="chatSidebarSection" class="conversation-navigation" hidden>
+          <div class="section-heading">
+            <h2 id="chatListHeading">我的对话</h2>
+            <div id="chatScopeBar" class="segmented-mini" hidden>
+              <button type="button" data-chat-scope="mine" class="active">我的</button>
+              <button type="button" data-chat-scope="all">全局</button>
+            </div>
           </div>
-          <div id="chatScopeBar" class="segmented-mini" hidden>
-            <button type="button" data-chat-scope="mine" class="active">我的</button>
-            <button type="button" data-chat-scope="all">全局巡检</button>
-          </div>
-          <div class="chat-search-box">
-            <i data-lucide="search" class="icon-xs" aria-hidden="true"></i>
-            <input id="chatSearchInput" type="search" placeholder="筛选对话标题…" aria-label="筛选对话">
-          </div>
-          <div id="chatThreadList" class="chat-thread-list" role="list"></div>
-          <button type="button" id="moreChatsBtn" class="quiet full-width-btn" hidden>加载更早对话</button>
+          <label class="conversation-search">
+            <svg aria-hidden="true"><use href="/static/dsh/icons.svg#search-outline"/></svg>
+            <input id="chatSearchInput" type="search" placeholder="查找对话" aria-label="查找对话">
+          </label>
+          <div id="chatThreadList" class="conversation-list" role="list" aria-label="对话列表"></div>
+          <button id="moreChatsBtn" type="button" class="quiet" hidden>加载更多对话</button>
         </section>
       </div>
 
       <footer class="sidebar-footer">
-        <button type="button" id="userMenuBtn" class="user-card-btn" title="个人设置与密码修改">
-          <span class="user-avatar" id="sidebarUserAvatar">师</span>
-          <span class="user-meta">
-            <strong id="sidebarUserName">未登录</strong>
-            <small id="sidebarUserRoleBadge">普通账号</small>
-          </span>
-          <i data-lucide="settings" class="icon-sm muted-icon" aria-hidden="true"></i>
-        </button>
-        <button type="button" id="quickLogoutBtn" class="icon-only quiet" title="退出登录" aria-label="退出登录">
-          <i data-lucide="log-out" class="icon-sm" aria-hidden="true"></i>
-        </button>
+        <div class="sidebar-footer-row">
+          <button type="button" id="userMenuBtn" class="actor-button quiet" aria-label="个人设置与改密" title="个人设置与改密">
+            <span class="actor-avatar">
+              <svg aria-hidden="true"><use href="/static/dsh/icons.svg#user-outline"/></svg>
+            </span>
+            <span class="actor-meta">
+              <strong id="sidebarUserName">未登录</strong>
+              <small id="sidebarUserRoleBadge">普通账号</small>
+            </span>
+            <svg class="settings-symbol" aria-hidden="true"><use href="/static/dsh/icons.svg#settings-outline"/></svg>
+          </button>
+          <button type="button" id="quickLogoutBtn" class="icon-only quiet" title="退出登录" aria-label="退出登录">
+            <i data-lucide="log-out" aria-hidden="true"></i>
+          </button>
+        </div>
       </footer>
     </aside>
 
-    <div class="workspace">
+    <section class="workspace">
       <header class="app-header">
-        <div class="header-left">
-          <button type="button" id="mobileMenuBtn" class="icon-only quiet" aria-label="打开导航菜单">
-            <i data-lucide="menu" aria-hidden="true"></i>
+        <div class="header-context">
+          <button type="button" id="openNavigation" class="icon-only quiet" aria-label="展开导航与对话列表" title="展开导航">
+            <svg aria-hidden="true"><use href="/static/dsh/icons.svg#panel-left-outline"/></svg>
           </button>
-          <div class="header-titles">
-            <h1 id="moduleTitle">库存与出入库</h1>
-            <span id="moduleSubtitle" class="header-subtitle">按名称、规格、房间或柜位查找，支持行内快捷入库与消耗出库</span>
-          </div>
+          <span class="header-workspace">实验室<span class="crumb-separator">/</span></span>
+          <h1 id="pageTitle">库存与出入库</h1>
+          <h2 id="conversationTitle">新的对话</h2>
         </div>
         <div class="header-actions">
-          <button type="button" id="lowStockQuickBtn" class="badge-action warn" hidden title="查看低库存预警耗材">
-            <i data-lucide="alert-triangle" class="icon-xs" aria-hidden="true"></i>
-            <span id="lowStockQuickCount">0 项预警</span>
+          <button type="button" id="lowStockQuickBtn" class="header-alert-pill" hidden title="查看低库存预警条目">
+            <span id="headerLowStockCount">0</span> 项预警
           </button>
-          <button type="button" id="refreshModuleBtn" class="quiet" title="刷新当前页面数据">
-            <i data-lucide="refresh-cw" class="icon-sm" aria-hidden="true"></i>
-            <span class="hide-sm">刷新</span>
+          <button type="button" id="quickSearchBtn" class="quiet icon-only" aria-label="库存与出入库" title="库存与出入库" hidden>
+            <svg aria-hidden="true"><use href="/static/dsh/icons.svg#search-outline"/></svg>
+          </button>
+          <button type="button" id="headerNewChatBtn" class="quiet icon-only" aria-label="新建对话" title="新建对话" hidden>
+            <svg aria-hidden="true"><use href="/static/dsh/icons.svg#new-chat-outline"/></svg>
+          </button>
+          <button type="button" id="refreshModuleBtn" class="quiet icon-only" aria-label="刷新当前页面" title="刷新当前页面">
+            <i data-lucide="refresh-cw" aria-hidden="true"></i>
           </button>
         </div>
       </header>
 
-      <div id="systemBanner" class="system-banner" hidden></div>
-      <div id="globalErrorBanner" class="error-banner" role="alert" hidden>
-        <span id="globalErrorText"></span>
-        <button type="button" id="dismissErrorBtn" class="quiet">关闭</button>
+      <div class="system-notices">
+        <div id="connectionNotice" class="notice connection-notice" role="status" hidden></div>
+        <div id="profileBanner" class="notice" role="status" hidden></div>
+        <div id="globalErrorBanner" role="alert" class="notice danger" hidden>
+          <span id="globalErrorText"></span>
+          <button type="button" id="dismissErrorBtn" class="quiet btn-xs">关闭</button>
+        </div>
       </div>
 
-      <main id="mainContent" class="main-content" tabindex="-1">
-        <!-- 模块 1：库存查询与快捷出入库工作台 -->
-        <section id="view-inventory" class="module-view"></section>
-
-        <!-- 模块 2：AI 智能助手 -->
-        <section id="view-chat" class="module-view view-chat-fill" hidden></section>
-
-        <!-- 模块 3：业务单据与操作流水 -->
-        <section id="view-workflows" class="module-view" hidden></section>
-
-        <!-- 模块 4：批量库存与柜位维护 -->
-        <section id="view-batch" class="module-view" hidden></section>
-
-        <!-- 模块 5：账号与权限管理 -->
-        <section id="view-admin" class="module-view" hidden></section>
+      <main class="app-shell" id="mainContent" tabindex="-1">
+        <section class="tab-panel active" id="view-inventory" aria-label="库存与出入库"></section>
+        <section class="tab-panel" id="view-chat" aria-label="AI 助手"></section>
+        <section class="tab-panel" id="view-workflows" aria-label="业务单据与流水"></section>
+        <section class="tab-panel" id="view-batch" aria-label="批量库存与柜位"></section>
+        <section class="tab-panel" id="view-admin" aria-label="账号与权限"></section>
       </main>
-
-      <!-- 移动端底部快捷导航 -->
-      <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="移动端底部导航"></nav>
-    </div>
+    </section>
   </div>
 
-  <!-- 弹窗 1：独立的表单两阶段变更核对确认框（不污染 AI 聊天列表） -->
-  <dialog id="confirmPlanDialog" class="modal-dialog modal-lg" aria-labelledby="confirmPlanTitle">
-    <header class="dialog-header">
-      <div>
-        <span class="eyebrow">二次确认 · 乐观锁校验</span>
-        <h2 id="confirmPlanTitle">核对本次业务变更</h2>
-      </div>
-      <button type="button" class="icon-only quiet" data-close-modal="confirmPlanDialog" aria-label="关闭">
-        <i data-lucide="x" aria-hidden="true"></i>
+  <!-- 移动端原版抽屉导航 -->
+  <dialog id="navigationDrawer" class="navigation-dialog" aria-label="导航菜单">
+    <header class="drawer-heading">
+      <strong>耗材助手</strong>
+      <button type="button" id="closeNavigation" class="icon-only quiet" aria-label="关闭导航">
+        <svg aria-hidden="true"><use href="/static/dsh/icons.svg#close-outline"/></svg>
       </button>
     </header>
-    <div class="dialog-body">
-      <p id="confirmPlanSummary" class="muted"></p>
-      <div id="confirmPlanDiffBody" class="confirm-diff-container"></div>
+    <div id="mobileSidebarSlot"></div>
+  </dialog>
+
+  <!-- 1. 独立表单变更确认弹窗（不污染 AI 对话列表） -->
+  <dialog id="confirmPlanDialog" aria-labelledby="confirmPlanTitle">
+    <header class="dialog-heading">
+      <div>
+        <span class="eyebrow">核对业务变更</span>
+        <h2 id="confirmPlanTitle">请核对本次变更</h2>
+      </div>
+      <button type="button" class="icon-only quiet" data-close-modal="confirmPlanDialog" aria-label="关闭">
+        <svg aria-hidden="true"><use href="/static/dsh/icons.svg#close-outline"/></svg>
+      </button>
+    </header>
+    <div class="dialog-content">
+      <p id="confirmPlanSummary" class="muted" style="margin-bottom:12px"></p>
+      <div id="confirmPlanDiffBody"></div>
       <p id="confirmPlanError" class="notice danger" role="alert" hidden></p>
     </div>
     <footer class="dialog-footer">
-      <button type="button" id="confirmPlanCancelBtn" class="secondary">取消，暂不执行</button>
-      <button type="button" id="confirmPlanSubmitBtn" class="primary">
-        <i data-lucide="check" class="icon-sm" aria-hidden="true"></i>
-        <span>确认执行变更</span>
-      </button>
+      <button type="button" id="confirmPlanCancelBtn">取消</button>
+      <button type="button" id="confirmPlanSubmitBtn" class="primary">确认执行</button>
     </footer>
   </dialog>
 
-  <!-- 弹窗 2：单品快捷出入库 / 借出 / 清点 / 建档 / 资料编辑弹窗 -->
-  <dialog id="stockActionDialog" class="modal-dialog" aria-labelledby="stockActionTitle">
-    <header class="dialog-header">
+  <!-- 2. 行内快捷入库/出库/单品库存操作弹窗 -->
+  <dialog id="stockActionDialog" aria-labelledby="stockActionTitle">
+    <header class="dialog-heading">
       <div>
-        <span class="eyebrow" id="stockActionEyebrow">库存操作</span>
+        <span id="stockActionEyebrow" class="eyebrow">库存操作</span>
         <h2 id="stockActionTitle">登记出入库</h2>
       </div>
       <button type="button" class="icon-only quiet" data-close-modal="stockActionDialog" aria-label="关闭">
-        <i data-lucide="x" aria-hidden="true"></i>
+        <svg aria-hidden="true"><use href="/static/dsh/icons.svg#close-outline"/></svg>
       </button>
     </header>
-    <form id="stockActionForm" class="dialog-form">
-      <div id="stockActionFormBody" class="dialog-body"></div>
-      <p id="stockActionError" class="notice danger" role="alert" hidden></p>
+    <form id="stockActionForm">
+      <div id="stockActionFormBody" class="dialog-content"></div>
+      <div style="padding:0 24px">
+        <p id="stockActionError" class="notice danger" role="alert" hidden></p>
+      </div>
       <footer class="dialog-footer">
-        <button type="button" class="secondary" data-close-modal="stockActionDialog">取消</button>
-        <button type="submit" id="stockActionSubmitBtn" class="primary">生成变更预览</button>
+        <button type="button" data-close-modal="stockActionDialog">取消</button>
+        <button type="submit" id="stockActionSubmitBtn" class="primary">生成核对预览</button>
       </footer>
     </form>
   </dialog>
 
-  <!-- 弹窗 3：耗材详情与扩展操作弹窗 -->
-  <dialog id="itemDetailDialog" class="modal-dialog modal-lg" aria-labelledby="itemDetailTitle">
-    <header class="dialog-header">
+  <!-- 3. 耗材详情与柜位照片弹窗 -->
+  <dialog id="itemDetailDialog" aria-labelledby="itemDetailTitle">
+    <header class="dialog-heading">
       <div>
-        <span class="eyebrow" id="itemDetailEyebrow">耗材档案</span>
+        <span id="itemDetailEyebrow" class="eyebrow">耗材档案</span>
         <h2 id="itemDetailTitle">耗材详情</h2>
       </div>
       <button type="button" class="icon-only quiet" data-close-modal="itemDetailDialog" aria-label="关闭">
-        <i data-lucide="x" aria-hidden="true"></i>
+        <svg aria-hidden="true"><use href="/static/dsh/icons.svg#close-outline"/></svg>
       </button>
     </header>
-    <div id="itemDetailBody" class="dialog-body"></div>
+    <div id="itemDetailBody" class="dialog-content"></div>
+    <footer class="dialog-footer">
+      <button type="button" data-close-modal="itemDetailDialog">关闭</button>
+    </footer>
   </dialog>
 
-  <!-- 弹窗 4：个人设置、修改密码与设备通知 -->
-  <dialog id="accountSettingsDialog" class="modal-dialog" aria-labelledby="accountSettingsTitle">
-    <header class="dialog-header">
+  <!-- 4. 管理员账号/权限/模板通用编辑弹窗 -->
+  <dialog id="adminModalDialog" aria-labelledby="adminModalTitle">
+    <header class="dialog-heading">
       <div>
-        <span class="eyebrow">账号与偏好</span>
-        <h2 id="accountSettingsTitle">个人设置</h2>
+        <span id="adminModalEyebrow" class="eyebrow">账号与权限</span>
+        <h2 id="adminModalTitle">编辑</h2>
+      </div>
+      <button type="button" class="icon-only quiet" data-close-modal="adminModalDialog" aria-label="关闭">
+        <svg aria-hidden="true"><use href="/static/dsh/icons.svg#close-outline"/></svg>
+      </button>
+    </header>
+    <div id="adminModalBody" class="dialog-content"></div>
+  </dialog>
+
+  <!-- 5. 个人设置与改密弹窗 -->
+  <dialog id="accountSettingsDialog" aria-labelledby="settingsTitle" style="max-width:540px">
+    <header class="dialog-heading">
+      <div>
+        <span class="eyebrow">个人偏好与安全</span>
+        <h2 id="settingsTitle">使用设置</h2>
       </div>
       <button type="button" class="icon-only quiet" data-close-modal="accountSettingsDialog" aria-label="关闭">
-        <i data-lucide="x" aria-hidden="true"></i>
+        <svg aria-hidden="true"><use href="/static/dsh/icons.svg#close-outline"/></svg>
       </button>
     </header>
-    <div id="accountSettingsBody" class="dialog-body"></div>
+    <div id="accountSettingsBody" class="dialog-content"></div>
   </dialog>
 
-  <!-- 弹窗 5：首次登录引导修改初始密码 -->
-  <dialog id="forcePasswordDialog" class="modal-dialog" aria-labelledby="forcePasswordTitle">
-    <header class="dialog-header">
+  <!-- 6. 首次登录强制改密弹窗 -->
+  <dialog id="forcePasswordDialog" aria-labelledby="forcePasswordTitle" style="max-width:460px">
+    <header class="dialog-heading">
       <div>
         <span class="eyebrow">安全提醒</span>
-        <h2 id="forcePasswordTitle">请修改初始登录密码</h2>
+        <h2 id="forcePasswordTitle">首次登录请修改初始密码</h2>
       </div>
     </header>
-    <form id="forcePasswordForm" class="dialog-form">
-      <div class="dialog-body">
-        <p class="muted">当前账号使用的是管理员分配的初始密码，为保障操作审计安全，请先设置您的个人新密码（不少于 8 位）。</p>
-        <div class="form-stack">
-          <label class="field-block">
-            <span>当前初始密码</span>
-            <input type="password" name="current_password" autocomplete="current-password" required>
-          </label>
-          <label class="field-block">
-            <span>新密码（至少 8 位）</span>
-            <input type="password" name="new_password" minlength="8" maxlength="128" autocomplete="new-password" required>
-          </label>
-          <label class="field-block">
-            <span>确认新密码</span>
-            <input type="password" name="confirm_password" minlength="8" maxlength="128" autocomplete="new-password" required>
-          </label>
-        </div>
+    <form id="forcePasswordForm">
+      <div class="dialog-content form-stack">
+        <p class="muted" style="margin:0">管理员为您分配了临时初始密码。为保障操作记录准确归属，请先设置您的个人密码。</p>
+        <label class="field-block">
+          <span>当前初始密码</span>
+          <input type="password" name="current_password" autocomplete="current-password" required>
+        </label>
+        <label class="field-block">
+          <span>新密码（至少 8 位）</span>
+          <input type="password" name="new_password" minlength="8" maxlength="128" autocomplete="new-password" required>
+        </label>
+        <label class="field-block">
+          <span>确认新密码</span>
+          <input type="password" name="confirm_password" minlength="8" maxlength="128" autocomplete="new-password" required>
+        </label>
         <p id="forcePasswordError" class="notice danger" role="alert" hidden></p>
       </div>
       <footer class="dialog-footer">
-        <button type="button" id="forcePasswordLogoutBtn" class="quiet">退出登录</button>
+        <button type="button" id="forcePasswordLogoutBtn">退出登录</button>
         <button type="submit" class="primary">保存新密码并进入系统</button>
       </footer>
     </form>
   </dialog>
 
-  <!-- 通用管理员弹窗容器（新建账号、权限矩阵配置、新建/编辑权限模板） -->
-  <dialog id="adminModalDialog" class="modal-dialog modal-lg" aria-labelledby="adminModalTitle">
-    <header class="dialog-header">
-      <div>
-        <span class="eyebrow" id="adminModalEyebrow">账号与权限管理</span>
-        <h2 id="adminModalTitle">管理配置</h2>
-      </div>
-      <button type="button" class="icon-only quiet" data-close-modal="adminModalDialog" aria-label="关闭">
-        <i data-lucide="x" aria-hidden="true"></i>
-      </button>
-    </header>
-    <div id="adminModalBody" class="dialog-body"></div>
-  </dialog>
-
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
 
   <script src="/static/dsh/markdown.js"></script>
   <script src="/static/lucide.min.js"></script>

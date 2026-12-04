@@ -289,6 +289,10 @@ def update_user(
                 raise HTTPException(
                     status_code=403, detail="仅超级管理员可修改超级管理员账号属性"
                 )
+            if bool(current["is_admin"]) and payload.is_admin is False and user_id != admin.id:
+                raise HTTPException(
+                    status_code=403, detail="不能取消其他超级管理员的超级管理员权限"
+                )
             if user_id == admin.id and payload.active is False:
                 raise ValueError("不能停用当前正在使用的管理员账号")
 

@@ -1,32 +1,24 @@
-"""Authentication routes: session status, one-time initial admin setup, login, logout, password change."""
+"""Authentication routes: session status, login, logout, password change."""
 from __future__ import annotations
-
-import json
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..auth import (
-    ALL_PERMISSIONS,
     SESSION_COOKIE_NAME,
     SESSION_TTL_DAYS,
     AuthenticationRequiredError,
     AuthUser,
-    PermissionDeniedError,
     check_login_rate_limit,
     create_session,
     extract_request_token,
     grouped_permission_catalog,
     hash_password,
     load_user_by_id,
-    needs_initial_setup,
-    normalize_permissions,
     record_auth_audit,
     revoke_session,
     revoke_user_sessions,
     row_to_auth_user,
-    validate_display_name,
-    validate_username,
     verify_password,
 )
 from .deps import client_ip, db_connect, is_secure_request, optional_user, require_user
@@ -35,14 +27,6 @@ router = APIRouter()
 
 # Constant dummy hash to equalize scrypt verification latency on missing usernames
 _DUMMY_SCRYPT_HASH = hash_password("dummy-anti-enumeration-secret")
-
-
-class SetupAdminRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    username: str = Field(min_length=2, max_length=64)
-    display_name: str = Field(min_length=1, max_length=64)
-    password: str = Field(min_length=8, max_length=128)
 
 
 class LoginRequest(BaseModel):
@@ -84,78 +68,18 @@ def _lookup_template_name(conn, template_id: int | None) -> str | None:
 @router.get("/api/auth/status")
 def auth_status(request: Request):
     user = optional_user(request)
+    if user is None:
+        return {
+            "authenticated": False,
+            "user": None,
+        }
     with db_connect() as conn:
-        needs_setup = needs_initial_setup(conn)
-        if user is None:
-            return {
-                "authenticated": False,
-                "needs_setup": needs_setup,
-                "user": None,
-            }
         template_name = _lookup_template_name(conn, user.template_id)
         return {
             "authenticated": True,
-            "needs_setup": False,
             "user": user.to_public_dict(template_name=template_name),
             "permission_catalog": grouped_permission_catalog(),
         }
-
-
-@router.post("/api/auth/setup")
-def setup_initial_admin(
-    payload: SetupAdminRequest, request: Request, response: Response
-):
-    username = validate_username(payload.username)
-    display_name = validate_display_name(payload.display_name)
-    pwd_hash = hash_password(payload.password)
-    perms_json = json.dumps(normalize_permissions(ALL_PERMISSIONS), ensure_ascii=False)
-    ip = client_ip(request)
-    device_id = request.headers.get("x-device-id", "").strip()
-    user_agent = request.headers.get("user-agent", "").strip()
-
-    with db_connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if not needs_initial_setup(conn):
-                raise PermissionDeniedError(
-                    ["admin:users"],
-                    "系统已完成初始管理员配置，不开放自助注册；请联系管理员创建账号",
-                )
-            cursor = conn.execute(
-                """
-                INSERT INTO users(
-                    username, display_name, password_hash, is_admin,
-                    permissions_json, active, must_change_password
-                )
-                VALUES (?, ?, ?, 1, ?, 1, 0)
-                """,
-                (username, display_name, pwd_hash, perms_json),
-            )
-            user_id = int(cursor.lastrowid)
-            session_id, raw_token, _expires = create_session(
-                conn,
-                user_id,
-                device_id=device_id,
-                ip_address=ip,
-                user_agent=user_agent,
-            )
-            record_auth_audit(
-                conn,
-                "setup_admin",
-                actor_user_id=user_id,
-                target_user_id=user_id,
-                detail={"username": username, "display_name": display_name},
-                ip_address=ip,
-            )
-            user = load_user_by_id(conn, user_id, session_id=session_id)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-
-    assert user is not None
-    _set_session_cookie(response, request, raw_token)
-    return {"ok": True, "user": user.to_public_dict()}
 
 
 @router.post("/api/auth/login")

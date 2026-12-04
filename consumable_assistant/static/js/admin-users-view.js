@@ -30,6 +30,11 @@ export function mountAdminUsersView() {
   if (!root) return;
 
   root.innerHTML = `
+    <div class="page-intro">
+      <span class="eyebrow">系统访问控制</span>
+      <h2>账号与细粒度权限管理</h2>
+      <p>分配校内成员登录账号、按需勾选 22 项细粒度业务权限，并维护可复用的自定义权限模板。</p>
+    </div>
     <div id="adminSubtabs" class="subtabs">
       <button type="button" class="subtab-btn active" data-adm-tab="users">账号与细粒度权限</button>
       <button type="button" class="subtab-btn" data-adm-tab="templates">自定义权限模板</button>
@@ -208,20 +213,19 @@ async function renderUsersPanel(container) {
       }
       return;
     }
-    const roleBtn = ev.target.closest("[data-toggle-admin]");
+    const roleBtn = ev.target.closest("[data-promote-admin]");
     if (roleBtn) {
-      const user = adminState.users.find((u) => u.id === Number(roleBtn.dataset.toggleAdmin));
-      if (!user) return;
-      const confirmMsg = user.is_admin
-        ? `确定取消「${user.display_name}」的超级管理员身份，改为按细粒度权限控制吗？`
-        : `确定将「${user.display_name}」提升为拥有全部权限的超级管理员吗？`;
-      if (!globalThis.confirm(confirmMsg)) return;
+      const user = adminState.users.find((u) => u.id === Number(roleBtn.dataset.promoteAdmin));
+      if (!user || user.is_admin) return;
+      if (!globalThis.confirm(`确定将「${user.display_name}」提升为拥有全部权限的超级管理员吗？（授予后其他超级管理员不能单方面撤销其超级管理员权限）`)) {
+        return;
+      }
       try {
         await apiRequest(`/api/admin/users/${user.id}`, {
           method: "PATCH",
-          json: { is_admin: !user.is_admin },
+          json: { is_admin: true },
         });
-        toast("角色身份已更新");
+        toast(`已将 ${user.display_name} 设为超级管理员`);
         await loadList();
       } catch (err) {
         showGlobalError(err.message);
@@ -251,15 +255,15 @@ function renderUsersTable(box) {
       if (!u.is_admin) {
         actions.push(`<button type="button" class="btn-xs primary-soft-btn" data-edit-perms="${u.id}">配置权限</button>`);
       }
-      actions.push(`<button type="button" class="btn-xs secondary" data-reset-pwd="${u.id}">重置密码</button>`);
-      if (store.user?.is_admin) {
+      actions.push(`<button type="button" class="btn-xs" data-reset-pwd="${u.id}">重置密码</button>`);
+      if (store.user?.is_admin && !u.is_admin) {
         actions.push(
-          `<button type="button" class="btn-xs quiet" data-toggle-admin="${u.id}">${u.is_admin ? "降为普通账号" : "设为超管"}</button>`
+          `<button type="button" class="btn-xs quiet" data-promote-admin="${u.id}">设为超管</button>`
         );
       }
-      if (!isSelf) {
+      if (!isSelf && !u.is_admin) {
         actions.push(
-          `<button type="button" class="btn-xs ${u.active ? "danger-btn" : "success-outline"}" data-toggle-active="${u.id}">${u.active ? "停用" : "启用"}</button>`
+          `<button type="button" class="btn-xs ${u.active ? "danger-btn" : ""}" data-toggle-active="${u.id}">${u.active ? "停用" : "启用"}</button>`
         );
       }
 

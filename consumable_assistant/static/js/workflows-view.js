@@ -49,6 +49,11 @@ export function mountWorkflowsView() {
   const root = $("#view-workflows");
   if (!root) return;
   root.innerHTML = `
+    <div class="page-intro">
+      <span class="eyebrow">业务与台账</span>
+      <h2>业务单据与操作流水</h2>
+      <p>查询与冲正库存操作记录，办理仪器耗材借还、课程实验清单排课预留及采购到货验收。</p>
+    </div>
     <div id="wfSubtabs" class="subtabs"></div>
     <div id="wfTabContent"></div>
   `;

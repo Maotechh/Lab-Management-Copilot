@@ -1,4 +1,4 @@
-/* Authentication views (initial setup, login, forced password change) and personal settings dialog. */
+/* Authentication views (login, forced initial password change) and personal settings dialog. */
 
 import { apiRequest } from "./api.js";
 import { can, emit, setAuthState, store } from "./state.js";
@@ -13,115 +13,53 @@ import {
   toast,
 } from "./utils.js";
 
-export function renderAuthScreen({ needsSetup = false, message = "" } = {}) {
+export function renderAuthScreen({ message = "" } = {}) {
   const card = $("#authCardBody");
   if (!card) return;
 
-  if (needsSetup) {
-    card.innerHTML = `
-      <span class="eyebrow">系统首次启动引导</span>
-      <h1>创建首个超级管理员</h1>
-      <p class="muted">当前系统尚无任何账号。请先创建超级管理员账号，后续所有普通成员账号均由管理员在后台分配。</p>
-      ${message ? `<p class="notice warn">${esc(message)}</p>` : ""}
-      <form id="setupAdminForm" class="form-stack">
-        <label class="field-block">
-          <span>管理员登录账号（字母/数字/下划线）</span>
-          <input name="username" autocomplete="username" placeholder="例如：admin" minlength="2" maxlength="64" required>
-        </label>
-        <label class="field-block">
-          <span>显示姓名（计入业务操作人记录）</span>
-          <input name="display_name" autocomplete="name" placeholder="例如：王老师" maxlength="64" required>
-        </label>
-        <label class="field-block">
-          <span>设置登录密码（至少 8 位）</span>
-          <input type="password" name="password" autocomplete="new-password" minlength="8" maxlength="128" required>
-        </label>
-        <label class="field-block">
-          <span>再次确认密码</span>
-          <input type="password" name="confirm_password" autocomplete="new-password" minlength="8" maxlength="128" required>
-        </label>
-        <p id="authFormError" class="notice danger" role="alert" hidden></p>
-        <button type="submit" class="primary full-width-btn" style="min-height:40px">创建管理员并进入系统</button>
-      </form>
-    `;
+  card.innerHTML = `
+    <span class="eyebrow">校内认证访问</span>
+    <h1>登录耗材管理系统</h1>
+    <p class="muted">请使用管理员分配的账号密码登录。系统仅在校内网络与学校 VPN 下开放，不提供公开自助注册。</p>
+    ${message ? `<p class="notice danger" style="margin-bottom:14px;border-radius:var(--dsw-radius-md)">${esc(message)}</p>` : ""}
+    <form id="loginForm" class="form-stack">
+      <label class="field-block">
+        <span>登录账号</span>
+        <input name="username" autocomplete="username" placeholder="请输入账号名 / 工号" required autofocus>
+      </label>
+      <label class="field-block">
+        <span>登录密码</span>
+        <input type="password" name="password" autocomplete="current-password" placeholder="请输入登录密码" required>
+      </label>
+      <p id="authFormError" class="notice danger" role="alert" style="border-radius:var(--dsw-radius-md)" hidden></p>
+      <button type="submit" class="primary full-width-btn" style="min-height:40px;margin-top:4px">登录系统</button>
+    </form>
+  `;
 
-    const form = $("#setupAdminForm", card);
-    form.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const errEl = $("#authFormError", card);
-      errEl.hidden = true;
-      const fd = new FormData(form);
-      const username = String(fd.get("username") || "").trim();
-      const display_name = String(fd.get("display_name") || "").trim();
-      const password = String(fd.get("password") || "");
-      const confirm = String(fd.get("confirm_password") || "");
-      if (password !== confirm) {
-        errEl.textContent = "两次输入的密码不一致";
-        errEl.hidden = false;
-        return;
-      }
-      const btn = form.querySelector('button[type="submit"]');
-      btn.disabled = true;
-      try {
-        await apiRequest("/api/auth/setup", {
-          method: "POST",
-          json: { username, display_name, password },
-          skipAuthRedirect: true,
-        });
-        toast("超级管理员创建成功");
-        emit("auth:logged-in");
-      } catch (err) {
-        errEl.textContent = err.message || "初始化失败";
-        errEl.hidden = false;
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  } else {
-    card.innerHTML = `
-      <span class="eyebrow">校内认证访问</span>
-      <h1>登录耗材管理系统</h1>
-      <p class="muted">请使用管理员分配的账号密码登录。未开放外部自助注册。</p>
-      ${message ? `<p class="notice warn">${esc(message)}</p>` : ""}
-      <form id="loginForm" class="form-stack">
-        <label class="field-block">
-          <span>登录账号</span>
-          <input name="username" autocomplete="username" placeholder="请输入账号名 / 工号" required autofocus>
-        </label>
-        <label class="field-block">
-          <span>登录密码</span>
-          <input type="password" name="password" autocomplete="current-password" placeholder="请输入密码" required>
-        </label>
-        <p id="authFormError" class="notice danger" role="alert" hidden></p>
-        <button type="submit" class="primary full-width-btn" style="min-height:40px">登录系统</button>
-      </form>
-    `;
-
-    const form = $("#loginForm", card);
-    form.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const errEl = $("#authFormError", card);
-      errEl.hidden = true;
-      const fd = new FormData(form);
-      const username = String(fd.get("username") || "").trim();
-      const password = String(fd.get("password") || "");
-      const btn = form.querySelector('button[type="submit"]');
-      btn.disabled = true;
-      try {
-        await apiRequest("/api/auth/login", {
-          method: "POST",
-          json: { username, password },
-          skipAuthRedirect: true,
-        });
-        emit("auth:logged-in");
-      } catch (err) {
-        errEl.textContent = err.message || "登录失败";
-        errEl.hidden = false;
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  }
+  const form = $("#loginForm", card);
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const errEl = $("#authFormError", card);
+    errEl.hidden = true;
+    const fd = new FormData(form);
+    const username = String(fd.get("username") || "").trim();
+    const password = String(fd.get("password") || "");
+    const btn = form.querySelector('button[type="submit"]');
+    btn.disabled = true;
+    try {
+      await apiRequest("/api/auth/login", {
+        method: "POST",
+        json: { username, password },
+        skipAuthRedirect: true,
+      });
+      emit("auth:logged-in");
+    } catch (err) {
+      errEl.textContent = err.message || "登录失败";
+      errEl.hidden = false;
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   refreshIcons();
 }
@@ -158,7 +96,6 @@ export function bindForcePasswordModal(onLogout) {
       });
       setAuthState({
         authenticated: true,
-        needs_setup: false,
         user: res.user,
       });
       form.reset();
@@ -188,21 +125,23 @@ export async function openAccountSettingsDialog(onLogout) {
   const permsCount = store.user.permissions?.length || 0;
 
   body.innerHTML = `
-    <div class="form-stack">
-      <div class="summary-strip">
-        <div>
-          <strong>${esc(store.user.display_name)}</strong>
-          <span class="muted">（@${esc(store.user.username)}）</span>
+    <div>
+      <section class="settings-section">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+          <div>
+            <strong>${esc(store.user.display_name)}</strong>
+            <span class="muted">（@${esc(store.user.username)}）</span>
+          </div>
+          <span class="badge ${store.user.is_admin ? "primary" : ""}">
+            ${store.user.is_admin ? "超级管理员" : store.user.template_name ? `模板：${esc(store.user.template_name)}` : `已授权 ${permsCount} 项权限`}
+          </span>
         </div>
-        <span class="badge ${store.user.is_admin ? "primary" : ""}">
-          ${store.user.is_admin ? "超级管理员" : store.user.template_name ? `模板：${esc(store.user.template_name)}` : `已授权 ${permsCount} 项权限`}
-        </span>
-      </div>
+      </section>
 
-      <section>
-        <h3 style="margin:0 0 8px;font-size:14.5px">界面外观</h3>
+      <section class="settings-section">
+        <h3>外观主题</h3>
         <label class="field-block">
-          <span>主题模式</span>
+          <span>显示模式</span>
           <select id="settingsThemeSelect">
             <option value="system" ${currentTheme === "system" ? "selected" : ""}>跟随系统自动切换</option>
             <option value="light" ${currentTheme === "light" ? "selected" : ""}>浅色模式</option>
@@ -211,10 +150,10 @@ export async function openAccountSettingsDialog(onLogout) {
         </label>
       </section>
 
-      <section style="border-top:1px solid var(--line);padding-top:14px">
-        <h3 style="margin:0 0 8px;font-size:14.5px">修改登录密码</h3>
+      <section class="settings-section">
+        <h3>修改个人密码</h3>
         <form id="selfPasswordForm" class="form-stack">
-          <div class="form-grid" style="margin-bottom:0">
+          <div class="form-grid" style="margin:0">
             <label class="field-block">
               <span>当前密码</span>
               <input type="password" name="current_password" autocomplete="current-password" required>
@@ -225,36 +164,37 @@ export async function openAccountSettingsDialog(onLogout) {
             </label>
           </div>
           <p id="selfPwdMsg" class="notice" hidden></p>
-          <div><button type="submit" class="secondary">更新密码</button></div>
+          <div><button type="submit">更新密码</button></div>
         </form>
       </section>
 
-      <section style="border-top:1px solid var(--line);padding-top:14px">
-        <h3 style="margin:0 0 6px;font-size:14.5px">低库存后台推送通知</h3>
-        <p class="muted small-text" style="margin:0 0 8px">开启后本设备可接收通用低库存提醒（需可信 HTTPS 与浏览器授权）。设备编号：<code>${esc(getDeviceId().slice(0, 12))}</code></p>
+      <section class="settings-section">
+        <h3>低库存后台提醒</h3>
+        <p class="muted small-text" style="margin:0 0 10px">开启后本设备可接收通用低库存通知（需可信 HTTPS 与浏览器授权）。</p>
         <div class="row-actions">
-          <button type="button" id="subscribePushBtn" class="secondary">订阅本设备通知</button>
-          ${can("admin:system") ? '<button type="button" id="testPushBtn" class="quiet">发送测试推送</button>' : ""}
+          <button type="button" id="subscribePushBtn">订阅本设备通知</button>
+          ${can("admin:system") ? '<button type="button" id="testPushBtn" class="quiet">发送测试提醒</button>' : ""}
         </div>
         <p id="pushStatusMsg" class="small-text muted" style="margin:6px 0 0"></p>
+        <p class="device-code" style="margin:8px 0 0">设备编号：${esc(getDeviceId())}</p>
       </section>
 
       ${
         can("admin:system")
-          ? `<section style="border-top:1px solid var(--line);padding-top:14px">
-              <h3 style="margin:0 0 6px;font-size:14.5px">AI 模型网关状态（系统运维）</h3>
+          ? `<section class="settings-section">
+              <h3>AI 模型网关自检</h3>
               <div class="row-actions">
-                <button type="button" id="checkAiGatewayBtn" class="secondary">检测学校模型连接</button>
+                <button type="button" id="checkAiGatewayBtn">检测校内模型连接</button>
                 <span id="aiGatewayBadge" class="badge">点击检测</span>
               </div>
             </section>`
           : ""
       }
 
-      <div style="border-top:1px solid var(--line);padding-top:14px;display:flex;justify-content:space-between;align-items:center">
-        <span class="muted small-text">退出后将销毁当前浏览器的登录会话</span>
+      <section class="settings-section" style="display:flex;justify-content:space-between;align-items:center">
+        <span class="muted small-text">退出后将注销当前浏览器会话</span>
         <button type="button" id="settingsLogoutBtn" class="danger-btn">退出登录</button>
-      </div>
+      </section>
     </div>
   `;
 
@@ -284,7 +224,7 @@ export async function openAccountSettingsDialog(onLogout) {
         },
       });
       form.reset();
-      msgEl.className = "notice ok";
+      msgEl.className = "notice";
       msgEl.textContent = "密码已更新，其他设备上的旧会话已自动下线。";
       msgEl.hidden = false;
     } catch (err) {

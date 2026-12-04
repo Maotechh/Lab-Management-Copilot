@@ -1,4 +1,4 @@
-/* Module 2: Personal AI Assistant Workspace (Streaming SSE, Multimodal Attachments, PCM Voice, Plan Sidebar). */
+/* Module 2: Personal AI Assistant Workspace (Original DSH UI + Live Tool/Query Summary Streaming). */
 
 import { apiRequest } from "./api.js";
 import { can, emit, store } from "./state.js";
@@ -28,6 +28,14 @@ const chatState = {
   tasks: [],
   runs: [],
   activities: [],
+  toolSteps: [],
+  liveStream: {
+    runId: null,
+    phase: "",
+    thinking: "",
+    reply: "",
+    steps: [],
+  },
   activePlan: null,
   selectedFiles: [],
   sending: false,
@@ -38,86 +46,17 @@ const chatState = {
   voiceTimer: null,
 };
 
-export function mountChatView() {
-  if (chatState.mounted) return;
-  const root = $("#view-chat");
-  if (!root) return;
-
-  root.innerHTML = `
-    <div id="chatWorkspaceGrid" class="chat-workspace">
-      <div class="chat-main-col">
-        <div id="chatScrollArea" class="chat-scroll-area">
-          <div style="max-width:820px;margin:0 auto 10px;text-align:center">
-            <button type="button" id="chatLoadOlderBtn" class="quiet btn-xs" hidden>查看更早的消息</button>
-          </div>
-          <div id="chatTranscript" class="chat-transcript" aria-live="polite"></div>
-          <div id="chatRunIndicator" style="max-width:820px;margin:10px auto 0"></div>
-        </div>
-
-        <div class="chat-composer-wrap">
-          <div id="chatPendingPlanBanner" style="max-width:820px;margin:0 auto 8px" hidden></div>
-          <div id="chatComposerBox" class="chat-composer-box">
-            <div id="chatAttachmentStrip" class="attachment-strip" hidden></div>
-            <textarea id="chatInput" rows="2" placeholder="输入问题或要办理的操作（如：查一下 307 房间 100mL 烧杯有多少？或上传实验清单核对）"></textarea>
-            <div class="chat-composer-toolbar">
-              <div class="row-actions">
-                <label class="secondary btn-xs" for="chatFileInput" style="cursor:pointer" title="添加 Excel/CSV 表格或清单照片">
-                  <i data-lucide="paperclip" class="icon-xs" aria-hidden="true"></i>
-                  <span>附件</span>
-                </label>
-                <input id="chatFileInput" type="file" multiple accept=".xlsx,.xls,.csv,.jpg,.jpeg,.png,.webp,.heic,.heif" hidden>
-                <button type="button" id="chatVoiceBtn" class="secondary btn-xs" title="语音输入">
-                  <i data-lucide="mic" class="icon-xs" aria-hidden="true"></i>
-                  <span id="chatVoiceLabel">语音</span>
-                </button>
-                <button type="button" id="chatVoiceStopBtn" class="warn-outline btn-xs" hidden>停止并转文字</button>
-                <button type="button" id="chatVoiceCancelBtn" class="quiet btn-xs" hidden>取消录音</button>
-                <span id="chatVoiceStatus" class="small-text muted"></span>
-              </div>
-              <div class="row-actions">
-                <button type="button" id="chatStopRunBtn" class="danger-btn btn-xs" hidden>
-                  <i data-lucide="square" class="icon-xs" aria-hidden="true"></i>
-                  <span>停止运行</span>
-                </button>
-                <button type="button" id="chatSendBtn" class="primary btn-xs" style="min-height:32px;padding:0 14px">
-                  <i data-lucide="send" class="icon-xs" aria-hidden="true"></i>
-                  <span>发送</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <aside id="chatPlanAside" class="chat-plan-aside" hidden aria-label="变更预览确认面板">
-        <header class="dialog-header" style="padding:14px 16px">
-          <div>
-            <span class="eyebrow">待确认变更计划</span>
-            <h3 style="margin:2px 0 0;font-size:15.5px" id="chatPlanTitle">请核对本次变更</h3>
-          </div>
-          <button type="button" id="chatClosePlanAsideBtn" class="icon-only quiet" aria-label="收起面板">
-            <i data-lucide="x" class="icon-sm" aria-hidden="true"></i>
-          </button>
-        </header>
-        <div id="chatPlanBody" class="chat-plan-body"></div>
-        <footer class="chat-plan-footer">
-          <button type="button" id="chatCancelPlanBtn" class="secondary">取消计划</button>
-          <button type="button" id="chatConfirmPlanBtn" class="primary">确认执行</button>
-        </footer>
-      </aside>
-    </div>
-  `;
-
-  bindSidebarControls();
-  bindComposerAndTranscript(root);
-  chatState.mounted = true;
+function resetLiveStream(runId = null, initialSteps = []) {
+  chatState.liveStream = {
+    runId,
+    phase: "",
+    thinking: "",
+    reply: "",
+    steps: initialSteps.map((s) => ({ ...s })),
+  };
 }
 
-function bindSidebarControls() {
-  const newBtn = $("#newChatBtn");
-  if (newBtn) {
-    newBtn.onclick = () => void createNewConversation();
-  }
+export function bindSidebarChatControls(onSelectThread) {
   const moreBtn = $("#moreChatsBtn");
   if (moreBtn) {
     moreBtn.onclick = () => void loadConversationList(true);
@@ -142,20 +81,169 @@ function bindSidebarControls() {
     listEl.onclick = (ev) => {
       const btn = ev.target.closest("[data-thread-id]");
       if (!btn) return;
-      void selectConversation(btn.dataset.threadId);
+      if (onSelectThread) {
+        void onSelectThread(btn.dataset.threadId);
+      } else {
+        void selectConversationFromSidebar(btn.dataset.threadId);
+      }
     };
   }
 }
 
+export async function loadSidebarConversationsOnly() {
+  if (!can("ai:chat")) return;
+  try {
+    await loadConversationList(false);
+  } catch {
+    // non-fatal sidebar preload
+  }
+}
+
+export function mountChatView() {
+  if (chatState.mounted) return;
+  const root = $("#view-chat");
+  if (!root) return;
+
+  const modelLabel = esc(store.config?.model || "deepseek-flash");
+
+  root.innerHTML = `
+    <div class="chat-layout" id="chatWorkspaceGrid">
+      <div class="conversation-main" id="conversationMain" data-phase="hero">
+        <div class="thread-scroll" id="chatScrollArea">
+          <div class="thread-content">
+            <button type="button" id="chatLoadOlderBtn" class="quiet older-messages" hidden>查看更早的消息</button>
+            <div id="chatTranscript" class="chat-transcript" aria-live="polite" aria-relevant="additions text"></div>
+            <div id="chatRunIndicator" class="run-list" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <button id="toLatestMessage" class="to-latest icon-only" type="button" aria-label="返回最新消息" title="返回最新消息" hidden>
+          <i data-lucide="arrow-down" aria-hidden="true"></i>
+        </button>
+
+        <div class="composer-area" id="composerArea">
+          <div class="hero-content">
+            <div class="hero-headline">
+              <i data-lucide="flask-conical" aria-hidden="true"></i>
+              <h2 id="chatHeroHeadline">有什么可以帮您？</h2>
+            </div>
+            <div class="hero-workspace" style="justify-content:center">
+              <svg aria-hidden="true"><use href="/static/dsh/icons.svg#folder-open-outline"/></svg>
+              <span id="chatHeroWorkspace">个人工作空间</span>
+            </div>
+          </div>
+
+          <button id="chatPendingPlanBanner" type="button" class="task-banner" hidden>
+            <i data-lucide="clipboard-check" aria-hidden="true"></i>
+            <span>
+              <strong id="taskBannerTitle">有一项变更需要确认</strong>
+              <small id="taskBannerDetail">点击展开完整预览后核对执行</small>
+            </span>
+            <svg aria-hidden="true"><use href="/static/dsh/icons.svg#chevron-right-outline"/></svg>
+          </button>
+
+          <div class="composer" id="chatComposerBox">
+            <div id="chatAttachmentStrip" class="attachment-previews"></div>
+            <label for="chatText" class="sr-only">向耗材助手发送消息</label>
+            <textarea id="chatText" rows="1" placeholder="询问耗材位置，或说明需要处理的事情" enterkeyhint="enter"></textarea>
+            <div class="composer-toolbar">
+              <div class="composer-tools">
+                <label class="attachment-button" for="chatFileInput" tabindex="0" role="button" aria-label="添加表格或照片" title="添加表格或照片">
+                  <svg aria-hidden="true"><use href="/static/dsh/icons.svg#plus-outline"/></svg>
+                </label>
+                <input id="chatFileInput" class="sr-only" type="file" multiple accept=".xlsx,.xls,.csv,.jpg,.jpeg,.png,.webp,.heic,.heif">
+                <button id="chatVoiceBtn" type="button" class="quiet icon-only" aria-label="语音输入" title="语音输入">
+                  <i data-lucide="mic" aria-hidden="true"></i>
+                </button>
+                <button id="chatVoiceStopBtn" type="button" class="record-stop" hidden>停止并识别</button>
+                <button id="chatVoiceCancelBtn" type="button" class="quiet" hidden>取消</button>
+              </div>
+              <div class="composer-trailing">
+                <span class="composer-model" id="chatModelBadge" title="校内模型网关">${modelLabel}</span>
+                <button id="chatStopRunBtn" type="button" class="icon-only quiet" aria-label="停止当前运行" title="停止当前运行" hidden>
+                  <i data-lucide="square" aria-hidden="true"></i>
+                </button>
+                <button id="chatSendBtn" type="button" class="primary send-button" aria-label="发送消息" title="发送消息" disabled>
+                  <svg aria-hidden="true"><use href="/static/dsh/icons.svg#send-outline"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <p id="chatVoiceStatus" role="status" class="voice-status"></p>
+          <div class="composer-caption">
+            <span>变更前会请您核对并确认</span>
+            <span id="sendHint">Enter 发送，Shift＋Enter 换行</span>
+          </div>
+
+          <div class="quick-prompts" id="quickPrompts">
+            <button type="button" class="quiet" data-quick-prompt="查询 100mL 烧杯的位置和可用数量。">
+              <svg aria-hidden="true"><use href="/static/dsh/icons.svg#search-outline"/></svg>查找耗材
+            </button>
+            <button type="button" class="quiet" data-quick-prompt="请根据附件准备一次实验。请先询问实验时间、人数与组数，再核对耗材规格和用量，预览预留与采购草案。">
+              <i data-lucide="clipboard-list" aria-hidden="true"></i>准备实验
+            </button>
+            <button type="button" class="quiet" data-quick-prompt="我要登记耗材入库，请帮助我核对物品、规格、位置和数量。">
+              <i data-lucide="package-plus" aria-hidden="true"></i>登记入库
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="plan-panel" id="chatPlanAside" aria-labelledby="chatPlanTitle" hidden>
+        <header class="plan-heading">
+          <div><h2 id="chatPlanTitle" tabindex="-1">核对本次变更</h2></div>
+          <button type="button" id="chatClosePlanAsideBtn" class="icon-only quiet" aria-label="关闭预览">
+            <svg aria-hidden="true"><use href="/static/dsh/icons.svg#close-outline"/></svg>
+          </button>
+        </header>
+        <p id="chatPlanMeta" class="plan-meta">确认前不会修改数据库记录，请仔细核对数量与柜位。</p>
+        <div id="chatPlanBody" class="preview"></div>
+        <footer class="plan-footer">
+          <button type="button" id="chatConfirmPlanBtn" class="primary">确认执行变更</button>
+          <div id="chatTaskActions">
+            <button type="button" id="chatCancelPlanBtn">取消此计划</button>
+          </div>
+        </footer>
+      </aside>
+    </div>
+  `;
+
+  bindComposerAndTranscript(root);
+  chatState.mounted = true;
+}
+
+function syncSendButtonState() {
+  const input = $("#chatText");
+  const sendBtn = $("#chatSendBtn");
+  if (!input || !sendBtn) return;
+  const hasContent = Boolean(input.value.trim() || chatState.selectedFiles.length);
+  sendBtn.disabled = chatState.sending || !hasContent;
+  sendBtn.setAttribute("aria-busy", String(chatState.sending));
+}
+
+function autoResizeTextarea(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+}
+
 function bindComposerAndTranscript(root) {
-  const input = $("#chatInput", root);
+  const input = $("#chatText", root);
   const fileInput = $("#chatFileInput", root);
   const sendBtn = $("#chatSendBtn", root);
   const box = $("#chatComposerBox", root);
+  const scrollArea = $("#chatScrollArea", root);
+  const toLatest = $("#toLatestMessage", root);
+
+  input.addEventListener("input", () => {
+    autoResizeTextarea(input);
+    syncSendButtonState();
+  });
 
   input.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
-      if (matchMedia("(min-width: 960px)").matches) {
+      if (matchMedia("(min-width: 768px)").matches) {
         ev.preventDefault();
         void sendMessage();
       }
@@ -177,8 +265,17 @@ function bindComposerAndTranscript(root) {
 
   sendBtn.onclick = () => void sendMessage();
 
+  scrollArea.addEventListener("scroll", () => {
+    const dist = scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight;
+    toLatest.hidden = dist < 140;
+  });
+  toLatest.onclick = () => {
+    scrollArea.scrollTo({ top: scrollArea.scrollHeight, behavior: "smooth" });
+  };
+
   $("#chatLoadOlderBtn", root).onclick = () => void loadOlderMessages();
   $("#chatStopRunBtn", root).onclick = () => void cancelActiveRun();
+  $("#chatPendingPlanBanner", root).onclick = () => togglePlanAside(true);
   $("#chatClosePlanAsideBtn", root).onclick = () => togglePlanAside(false);
   $("#chatCancelPlanBtn", root).onclick = () => void cancelActivePlan();
   $("#chatConfirmPlanBtn", root).onclick = () => void confirmActivePlan();
@@ -187,11 +284,29 @@ function bindComposerAndTranscript(root) {
   $("#chatVoiceStopBtn", root).onclick = () => void stopAndTranscribeVoice();
   $("#chatVoiceCancelBtn", root).onclick = () => void cancelVoiceRecording();
 
-  $("#chatTranscript", root).addEventListener("click", async (ev) => {
-    const promptBtn = ev.target.closest("[data-quick-prompt]");
-    if (promptBtn) {
-      input.value = promptBtn.dataset.quickPrompt;
-      input.focus();
+  $("#quickPrompts", root).addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-quick-prompt]");
+    if (!btn) return;
+    input.value = btn.dataset.quickPrompt;
+    autoResizeTextarea(input);
+    syncSendButtonState();
+    input.focus();
+  });
+
+  const handleTranscriptActions = async (ev) => {
+    const copyBtn = ev.target.closest("[data-copy-msg]");
+    if (copyBtn) {
+      const msg = chatState.messages.find((m) => String(m.id) === copyBtn.dataset.copyMsg);
+      const text = msg?.content || msg?.result?.reply || "";
+      if (text && navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+        toast("已复制回复内容");
+      }
+      return;
+    }
+    const cancelBtn = ev.target.closest("[data-cancel-run]");
+    if (cancelBtn) {
+      await cancelActiveRun();
       return;
     }
     const retryBtn = ev.target.closest("[data-retry-run]");
@@ -211,9 +326,11 @@ function bindComposerAndTranscript(root) {
     if (openPlanBtn) {
       togglePlanAside(true);
     }
-  });
+  };
 
-  // Inline checklist form submission inside chat messages
+  $("#chatTranscript", root).addEventListener("click", handleTranscriptActions);
+  $("#chatRunIndicator", root).addEventListener("click", handleTranscriptActions);
+
   $("#chatTranscript", root).addEventListener("submit", async (ev) => {
     const form = ev.target.closest(".chat-inline-checklist-form");
     if (!form) return;
@@ -225,18 +342,31 @@ function bindComposerAndTranscript(root) {
 export async function refreshChatView() {
   if (!can("ai:chat")) return;
   mountChatView();
-  const scopeBar = $("#chatScopeBar");
-  if (scopeBar) scopeBar.hidden = !can("admin:users");
+  updateHeroGreeting();
 
   await loadConversationList(false);
   if (!chatState.activeConversationId) {
     if (chatState.conversations.length > 0) {
-      await selectConversation(chatState.conversations[0].id);
+      await selectConversationFromSidebar(chatState.conversations[0].id);
     } else {
       await createNewConversation();
     }
   } else {
     await refreshActiveConversation();
+    if (!chatState.eventSource) {
+      connectConversationEvents(chatState.activeConversationId);
+    }
+  }
+}
+
+function updateHeroGreeting() {
+  const ws = $("#chatHeroWorkspace");
+  if (ws && store.user) {
+    ws.textContent = `${store.user.display_name} · 个人对话空间`;
+  }
+  const badge = $("#chatModelBadge");
+  if (badge && store.config?.model) {
+    badge.textContent = store.config.model;
   }
 }
 
@@ -264,59 +394,159 @@ function renderSidebarThreadList() {
   if (!listEl) return;
   const q = ($("#chatSearchInput")?.value || "").trim().toLowerCase();
   const filtered = chatState.conversations.filter((c) =>
-    (c.title || "新对话").toLowerCase().includes(q)
+    (c.title || "新的对话").toLowerCase().includes(q)
   );
   if (!filtered.length) {
-    listEl.innerHTML = `<p class="muted small-text" style="padding:8px">暂无对话记录</p>`;
+    listEl.innerHTML = `<p class="muted small-text" style="padding:6px 12px;margin:0">暂无对话记录</p>`;
     return;
   }
   listEl.innerHTML = filtered
-    .map(
-      (c) => `
-      <button type="button" class="chat-thread-btn ${c.id === chatState.activeConversationId ? "active" : ""}" data-thread-id="${esc(c.id)}">
-        <strong>${esc((c.title || "新的对话").slice(0, 42))}</strong>
-        <small>${c.owner_name ? esc(c.owner_name) + " · " : ""}${fmtDate(c.updated_at)}</small>
-      </button>`
-    )
+    .map((c) => {
+      const active = c.id === chatState.activeConversationId;
+      const prefix = c.owner_name && chatState.scope === "all" ? `[${c.owner_name}] ` : "";
+      const titleText = prefix + (c.title || "新的对话").replace(/\s+/g, " ").slice(0, 44);
+      return `
+        <button type="button" class="conversation-entry" aria-current="${active ? "true" : "false"}" data-thread-id="${esc(c.id)}" title="${esc(titleText)}">
+          <strong>${esc(titleText)}</strong>
+        </button>`;
+    })
     .join("");
 }
 
 export async function createNewConversation() {
+  mountChatView();
+  updateHeroGreeting();
   try {
     const res = await apiRequest("/api/chat/conversations", { method: "POST" });
     await loadConversationList(false);
-    await selectConversation(res.conversation_id);
-    $("#chatInput")?.focus();
+    await selectConversationFromSidebar(res.conversation_id);
+    $("#chatText")?.focus();
   } catch (err) {
     showGlobalError(err.message || "新建对话失败");
   }
 }
 
-async function selectConversation(conversationId) {
+export async function selectConversationFromSidebar(conversationId) {
   if (!conversationId) return;
+  mountChatView();
+  updateHeroGreeting();
   teardownChatStream();
   chatState.activeConversationId = conversationId;
   chatState.olderCursor = null;
+  resetLiveStream(null, []);
   renderSidebarThreadList();
   await refreshActiveConversation();
   connectConversationEvents(conversationId);
 }
 
+function upsertLiveToolStep(stepPayload) {
+  if (!stepPayload || !stepPayload.name) return;
+  const runId = stepPayload.run_id;
+  if (chatState.liveStream.runId && runId && chatState.liveStream.runId !== runId) {
+    resetLiveStream(runId, []);
+  } else if (!chatState.liveStream.runId && runId) {
+    chatState.liveStream.runId = runId;
+  }
+
+  const steps = chatState.liveStream.steps;
+  let targetIdx = -1;
+  if (stepPayload.call_id) {
+    targetIdx = steps.findIndex((s) => s.call_id && s.call_id === stepPayload.call_id);
+  }
+  if (targetIdx === -1 && stepPayload.status !== "running") {
+    // Match the most recent running step of the same tool name
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (steps[i].name === stepPayload.name && steps[i].status === "running") {
+        targetIdx = i;
+        break;
+      }
+    }
+  }
+  if (targetIdx === -1 && stepPayload.status === "running") {
+    // Avoid duplicate running entries when both delta and pre-exec emit for the same tool
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (steps[i].name === stepPayload.name && steps[i].status === "running") {
+        targetIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (targetIdx >= 0) {
+    steps[targetIdx] = {
+      ...steps[targetIdx],
+      ...stepPayload,
+      query_summary: stepPayload.query_summary || steps[targetIdx].query_summary || "",
+      result_summary: stepPayload.result_summary || steps[targetIdx].result_summary || "",
+    };
+  } else {
+    steps.push({ ...stepPayload });
+  }
+}
+
 function connectConversationEvents(conversationId) {
   teardownChatStream();
   const es = new EventSource(`/api/chat/conversations/${encodeURIComponent(conversationId)}/events`);
-  const refreshDebounced = () => {
+
+  const refreshDebounced = (reloadSidebar = false) => {
     clearTimeout(connectConversationEvents.timer);
     connectConversationEvents.timer = setTimeout(() => {
       if (chatState.activeConversationId === conversationId && store.activeModule === "chat") {
         void refreshActiveConversation();
+        if (reloadSidebar) void loadConversationList(false);
       }
-    }, 180);
+    }, 150);
   };
-  for (const kind of ["message", "run", "task", "tool"]) {
-    es.addEventListener(kind, refreshDebounced);
-  }
+
+  es.addEventListener("tool_step", (ev) => {
+    try {
+      const data = JSON.parse(ev.data || "{}");
+      upsertLiveToolStep(data);
+      updateConversationPhase();
+      renderRunStatus(true);
+    } catch {
+      // ignore malformed SSE frame
+    }
+  });
+
+  es.addEventListener("stream", (ev) => {
+    try {
+      const data = JSON.parse(ev.data || "{}");
+      if (data.run_id && chatState.liveStream.runId !== data.run_id) {
+        chatState.liveStream.runId = data.run_id;
+      }
+      if (data.phase) chatState.liveStream.phase = data.phase;
+      if (typeof data.thinking === "string" && data.thinking) {
+        chatState.liveStream.thinking = data.thinking;
+      }
+      if (typeof data.reply === "string") {
+        chatState.liveStream.reply = data.reply;
+      }
+      updateConversationPhase();
+      renderRunStatus(true);
+    } catch {
+      // ignore malformed SSE frame
+    }
+  });
+
+  es.addEventListener("message", () => refreshDebounced(true));
+  es.addEventListener("run", () => refreshDebounced(false));
+  es.addEventListener("task", () => refreshDebounced(false));
   chatState.eventSource = es;
+}
+
+function updateConversationPhase() {
+  const main = $("#conversationMain");
+  if (!main) return;
+  const activeRun = chatState.runs.find((r) => ["queued", "running"].includes(r.status));
+  const hasMessages = chatState.messages.length > 0 || Boolean(activeRun) || chatState.liveStream.steps.length > 0;
+  main.dataset.phase = hasMessages ? "active" : "hero";
+
+  const curConv = chatState.conversations.find((c) => c.id === chatState.activeConversationId);
+  const titleEl = $("#conversationTitle");
+  if (titleEl) {
+    titleEl.textContent = (curConv?.title || chatState.messages[0]?.content || "新的对话").slice(0, 36);
+  }
 }
 
 async function refreshActiveConversation() {
@@ -328,12 +558,28 @@ async function refreshActiveConversation() {
   chatState.tasks = view.tasks || [];
   chatState.runs = view.runs || [];
   chatState.activities = view.activities || [];
+  chatState.toolSteps = view.tool_steps || [];
+
+  const activeRun = chatState.runs.find((r) => ["queued", "running"].includes(r.status));
+  if (activeRun) {
+    const persistedSteps = chatState.toolSteps.filter((s) => s.run_id === activeRun.run_id);
+    if (chatState.liveStream.runId !== activeRun.run_id) {
+      resetLiveStream(activeRun.run_id, persistedSteps);
+    } else {
+      for (const st of persistedSteps) {
+        upsertLiveToolStep(st);
+      }
+    }
+  } else {
+    resetLiveStream(null, []);
+  }
 
   const olderBtn = $("#chatLoadOlderBtn");
   if (olderBtn) olderBtn.hidden = !chatState.olderCursor;
 
+  updateConversationPhase();
   renderTranscript();
-  renderRunStatus();
+  renderRunStatus(false);
   syncActivePlanPanel();
 }
 
@@ -349,32 +595,74 @@ async function loadOlderMessages() {
   renderTranscript(false);
 }
 
+function renderToolStepsListHtml(steps) {
+  if (!steps || !steps.length) return "";
+  return `
+    <div class="tool-step-list">
+      ${steps
+        .map((s) => {
+          const st = s.status || (s.error ? "error" : "done");
+          const resultText =
+            s.result_summary ||
+            (st === "running" ? "正在执行查询与数据校验…" : "");
+          return `
+            <div class="tool-step-item" data-step-status="${esc(st)}">
+              <span class="tool-step-dot" aria-hidden="true"></span>
+              <div class="tool-step-body">
+                <div class="tool-step-head">
+                  <strong>${esc(s.label || s.name)}</strong>
+                  ${s.query_summary ? `<span class="tool-step-query">${esc(s.query_summary)}</span>` : ""}
+                </div>
+                ${resultText ? `<div class="tool-step-result">${esc(resultText)}</div>` : ""}
+              </div>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
+function buildFallbackTraceFromToolResults(toolResults) {
+  if (!Array.isArray(toolResults) || !toolResults.length) return [];
+  const names = {
+    inventory_search: "查询耗材库存",
+    workflow_query: "查询业务单据",
+    history_search: "查询库存操作流水",
+    read_attachment: "读取对话附件",
+    prepare_attachment: "核对实验耗材清单",
+    inventory_import_preview: "预览表格批量导入",
+    business_preview: "生成业务变更预览",
+    analyze_attachments: "运行附件数据分析",
+    export_inventory: "导出库存 Excel",
+    export_history: "导出操作记录 Excel",
+    export_task: "导出任务清单",
+  };
+  return toolResults.map((entry) => {
+    const code = entry.tool || entry.name || "tool";
+    const r = entry.result || {};
+    return {
+      name: code,
+      label: names[code] || code,
+      query_summary: r.search?.q ? `关键词「${r.search.q}」` : "",
+      result_summary: r.error
+        ? r.error
+        : r.total_count !== undefined
+        ? `共返回 ${r.total_count} 条记录`
+        : "已完成处理",
+      status: r.error ? "error" : "done",
+    };
+  });
+}
+
 function renderTranscript(scrollToEnd = true) {
   const container = $("#chatTranscript");
   const scrollArea = $("#chatScrollArea");
   if (!container) return;
 
   if (!chatState.messages.length) {
-    const prompts = [
-      "查询 100mL 烧杯在哪些房间和柜位，可用数量多少？",
-      "307 房间的无水乙醇刚入库了 4 瓶，帮我生成入库预览。",
-      "307 房间 A1 柜的 100mL 烧杯实验消耗了 2 个，帮我登记。",
-    ];
-    container.innerHTML = `
-      <div class="chat-welcome-card surface">
-        <span class="eyebrow">AI 耗材管理助手</span>
-        <h2>您好，${esc(store.user?.display_name || "老师")}！有什么可以帮您？</h2>
-        <p class="muted">支持自然语言查库存、登记出入库、上传实验清单照片或 Excel 核对。所有业务修改均会先生成预览供您核对确认。</p>
-        <div class="quick-prompt-grid">
-          ${prompts
-            .map(
-              (p) =>
-                `<button type="button" class="secondary btn-xs" data-quick-prompt="${esc(p)}">${esc(p.slice(0, 22))}…</button>`
-            )
-            .join("")}
-        </div>
-      </div>
-    `;
+    container.innerHTML = "";
+    refreshIcons();
     return;
   }
 
@@ -385,41 +673,74 @@ function renderTranscript(scrollToEnd = true) {
       const isUser = msg.role === "user";
       const res = msg.result || {};
       const text = msg.content || res.reply || "";
-      const renderedBody = isUser
-        ? `<div style="white-space:pre-wrap">${esc(text)}</div>`
-        : `<div class="dsh-md-markdown">${globalThis.LabMarkdown ? globalThis.LabMarkdown.render(text) : esc(text)}</div>`;
+
+      if (isUser) {
+        const linkedRun = runByMsgId.get(Number(msg.id));
+        const orphanRetry =
+          linkedRun && ["failed", "cancelled"].includes(linkedRun.status) && !linkedRun.result
+            ? `<div class="chat-message-actions"><button type="button" class="quiet" data-retry-run="${esc(linkedRun.run_id)}">重新发送</button></div>`
+            : "";
+        return `
+          <article class="chat-message user">
+            <div class="chat-message-body">${esc(text)}</div>
+            <div class="chat-message-role">${esc(msg.actor || store.user?.display_name || "我")} · ${fmtDate(msg.created_at)}</div>
+            ${orphanRetry}
+          </article>
+        `;
+      }
+
+      const trace =
+        Array.isArray(res.tool_trace) && res.tool_trace.length
+          ? res.tool_trace
+          : buildFallbackTraceFromToolResults(res.tool_results);
+
+      const traceSummaryLabels = [...new Set(trace.map((t) => t.label))].slice(0, 3).join("、");
+      const traceHtml = trace.length
+        ? `<details class="chat-tool-process">
+             <summary>已调用 ${trace.length} 项工具（${esc(traceSummaryLabels)}${trace.length > 3 ? " 等" : ""}）</summary>
+             <div class="chat-tool-details">
+               ${renderToolStepsListHtml(trace)}
+             </div>
+           </details>`
+        : "";
+
+      const attachmentsHtml = (res.attachments || [])
+        .map(
+          (f) =>
+            `<span class="chat-file-chip"><i data-lucide="paperclip" class="icon-sm"></i>${esc(f.filename)}</span>`
+        )
+        .join("");
+
+      const renderedMd = globalThis.LabMarkdown
+        ? globalThis.LabMarkdown.render(text)
+        : esc(text);
 
       const toolsHtml = (res.tool_results || []).map(renderChatToolOutput).join("");
-      const failedRun =
-        !isUser && ["failed", "cancelled"].includes(res.status) && res.run_id
-          ? `<div style="margin-top:8px"><button type="button" class="secondary btn-xs" data-retry-run="${esc(res.run_id)}"><i data-lucide="rotate-cw" class="icon-xs"></i> 重新发送</button></div>`
-          : "";
-      const planChip =
-        !isUser && res.status === "pending_confirmation"
-          ? `<div class="notice warn" style="display:flex;justify-content:space-between;align-items:center;margin-top:10px">
-               <span>已生成待确认业务预览，请核对右侧面板后点击确认执行。</span>
-               <button type="button" class="primary btn-xs" data-open-plan="1">查看预览</button>
-             </div>`
+
+      const planNotice =
+        res.status === "pending_confirmation"
+          ? `<div class="chat-result"><p>已生成变更预览，请核对右侧计划中的数量、柜位与关联记录后确认执行。<button type="button" class="quiet btn-xs" style="margin-left:8px;color:var(--link)" data-open-plan="1">打开核对面板</button></p></div>`
           : "";
 
-      // Check if a user message's run failed without producing an assistant message
-      const linkedRun = isUser ? runByMsgId.get(Number(msg.id)) : null;
-      const orphanRetry =
-        linkedRun && ["failed", "cancelled"].includes(linkedRun.status) && !linkedRun.result
-          ? `<div style="margin-top:6px"><button type="button" class="secondary btn-xs" data-retry-run="${esc(linkedRun.run_id)}">重试此消息</button></div>`
-          : "";
+      const retryable = ["failed", "cancelled"].includes(res.status) && res.run_id;
+      const retryBtn = retryable
+        ? `<button type="button" class="quiet" data-retry-run="${esc(res.run_id)}">重新发送</button>`
+        : "";
 
       return `
-        <article class="chat-bubble ${isUser ? "user" : "assistant"}">
-          <div class="chat-bubble-meta">
-            <strong>${isUser ? esc(msg.actor || store.user?.display_name || "我") : "耗材助手"}</strong>
-            <span>${fmtDate(msg.created_at)}</span>
-          </div>
-          ${renderedBody}
+        <article class="chat-message assistant">
+          ${attachmentsHtml}
+          ${traceHtml}
+          <div class="chat-message-body dsh-md-markdown"${res.status === "failed" ? ' data-result-status="failed"' : ""}>${renderedMd}</div>
           ${toolsHtml}
-          ${planChip}
-          ${failedRun}
-          ${orphanRetry}
+          ${planNotice}
+          <div class="chat-message-actions">
+            <button type="button" class="quiet icon-only" data-copy-msg="${esc(msg.id)}" aria-label="复制回复" title="复制回复">
+              <svg aria-hidden="true"><use href="/static/dsh/icons.svg#copy-outline"/></svg>
+            </button>
+            ${retryBtn}
+            <time>${fmtDate(msg.created_at)}</time>
+          </div>
         </article>
       `;
     })
@@ -435,14 +756,11 @@ function renderTranscript(scrollToEnd = true) {
 
 function renderChatToolOutput(entry) {
   const data = entry.result || {};
-  if (data.error) {
-    return `<div class="chat-tool-card"><span class="badge danger">工具提示</span> <span class="small-text">${esc(data.error)}</span></div>`;
-  }
   if (data.type === "export" && data.url) {
-    return `<div class="chat-tool-card"><a class="button secondary btn-xs" href="${esc(data.url)}"><i data-lucide="download" class="icon-xs"></i> 下载 ${esc(data.filename || "导出报表")}</a></div>`;
+    return `<div class="chat-result"><a class="button" href="${esc(data.url)}"><i data-lucide="download" class="icon-sm"></i><span>下载 ${esc(data.filename || "导出文件")}</span></a></div>`;
   }
   if (data.type === "inventory" && Array.isArray(data.rows) && data.rows.length) {
-    return `<details class="chat-tool-card"><summary class="small-text" style="cursor:pointer">已查询库存明细（共 ${esc(data.total_count ?? data.rows.length)} 条）</summary><div style="margin-top:8px">${tableHtml(
+    return `<details class="chat-result"><summary>查看查询到的库存明细表（共 ${esc(data.total_count ?? data.rows.length)} 条）</summary>${tableHtml(
       ["科目", "耗材与规格", "房间柜位", "可用数量"],
       data.rows.slice(0, 20).map((r) => [
         esc(r.category || "—"),
@@ -450,10 +768,10 @@ function renderChatToolOutput(entry) {
         esc(`${r.physical_room || r.lab || ""} ${r.location_code || ""}`.trim()),
         fmtQty(r.available_quantity, r.unit),
       ])
-    )}</div></details>`;
+    )}</details>`;
   }
-  if (data.type === "history" && Array.isArray(data.rows)) {
-    return `<details class="chat-tool-card"><summary class="small-text" style="cursor:pointer">已查询操作流水（${data.rows.length} 条）</summary><div style="margin-top:8px">${tableHtml(
+  if (data.type === "history" && Array.isArray(data.rows) && data.rows.length) {
+    return `<details class="chat-result"><summary>查看查询到的操作流水（${data.rows.length} 条）</summary>${tableHtml(
       ["时间", "耗材", "动作", "变动", "操作人"],
       data.rows.slice(0, 15).map((r) => [
         fmtDate(r.created_at),
@@ -462,7 +780,7 @@ function renderChatToolOutput(entry) {
         fmtDelta(r.delta_quantity, r.unit),
         esc(r.actor),
       ])
-    )}</div></details>`;
+    )}</details>`;
   }
   if (data.type === "preparation" && data.preview_id && can("lesson:prepare")) {
     return renderInlineChecklistCard(data);
@@ -474,21 +792,21 @@ function renderInlineChecklistCard(data) {
   const rows = data.rows || [];
   if (!rows.length) return "";
   return `
-    <details class="chat-tool-card" open>
-      <summary style="cursor:pointer;font-weight:600">实验清单核对（共 ${rows.length} 项）</summary>
-      <form class="chat-inline-checklist-form" data-preview-id="${esc(data.preview_id)}" style="margin-top:10px">
+    <details class="chat-result" open>
+      <summary style="font-weight:500">课程实验清单核对（共 ${rows.length} 项）</summary>
+      <form class="chat-inline-checklist-form chat-checklist-form" data-preview-id="${esc(data.preview_id)}">
         ${tableHtml(
-          ["勾选", "耗材与规格", "需求量", "方式", "库存匹配状态"],
+          ["选择", "耗材与规格", "需求量", "方式", "匹配状态"],
           rows.map((r) => [
             `<input type="checkbox" data-cl-row="${Number(r.row_number)}" ${r.status === "足够" ? "checked" : ""}>`,
             `${esc(r.name)} ${esc(r.spec || "")}`,
-            `<input type="text" data-cl-qty="${Number(r.row_number)}" value="${esc(r.required_quantity ?? "")}" style="width:76px;min-height:28px"> ${esc(r.unit || "")}`,
-            `<select data-cl-act="${Number(r.row_number)}" style="min-height:28px"><option value="consume" ${r.action !== "borrow" ? "selected" : ""}>消耗</option><option value="borrow" ${r.action === "borrow" ? "selected" : ""}>借用</option></select>`,
+            `<input type="text" data-cl-qty="${Number(r.row_number)}" value="${esc(r.required_quantity ?? "")}" style="width:76px;min-height:30px"> ${esc(r.unit || "")}`,
+            `<select data-cl-act="${Number(r.row_number)}" style="min-height:30px"><option value="consume" ${r.action !== "borrow" ? "selected" : ""}>消耗</option><option value="borrow" ${r.action === "borrow" ? "selected" : ""}>借用</option></select>`,
             esc(r.status || "待核对"),
           ])
         )}
-        <div style="margin-top:10px;display:flex;justify-content:flex-end">
-          <button type="submit" class="primary btn-xs">按勾选项生成扣减预览</button>
+        <div style="display:flex;justify-content:flex-end">
+          <button type="submit" class="primary">按勾选项生成扣减预览</button>
         </div>
       </form>
     </details>
@@ -521,14 +839,19 @@ async function submitInlineChecklistForm(form) {
     payload.borrower = store.user?.display_name || "授课教师";
     payload.purpose = "实验教学";
     payload.destination = "教学实验室";
-    payload.due_at = toShanghaiIso(new Date(Date.now() + 7 * 86400_000 + 8 * 3600_000).toISOString().slice(0, 16));
+    payload.due_at = toShanghaiIso(
+      new Date(Date.now() + 7 * 86400_000 + 8 * 3600_000).toISOString().slice(0, 16)
+    );
   }
   try {
-    await apiRequest(`/api/chat/conversations/${encodeURIComponent(cid)}/checklists/${encodeURIComponent(previewId)}/plan`, {
-      method: "POST",
-      json: payload,
-      requestId: newRequestId(),
-    });
+    await apiRequest(
+      `/api/chat/conversations/${encodeURIComponent(cid)}/checklists/${encodeURIComponent(previewId)}/plan`,
+      {
+        method: "POST",
+        json: payload,
+        requestId: newRequestId(),
+      }
+    );
     await refreshActiveConversation();
     togglePlanAside(true);
   } catch (err) {
@@ -536,26 +859,83 @@ async function submitInlineChecklistForm(form) {
   }
 }
 
-function renderRunStatus() {
+function renderRunStatus(scrollIfNearEnd = false) {
   const indicator = $("#chatRunIndicator");
   const stopBtn = $("#chatStopRunBtn");
+  const scrollArea = $("#chatScrollArea");
   const activeRun = chatState.runs.find((r) => ["queued", "running"].includes(r.status));
   if (stopBtn) stopBtn.hidden = !activeRun;
   if (!indicator) return;
-  if (!activeRun) {
+
+  const hasLiveActivity =
+    Boolean(activeRun) ||
+    Boolean(chatState.liveStream.steps.length && chatState.sending);
+
+  if (!hasLiveActivity) {
     indicator.innerHTML = "";
     return;
   }
-  const recentTools = chatState.activities
-    .filter((a) => a.run_id === activeRun.run_id)
-    .map((a) => a.name)
-    .slice(-3)
-    .join(" → ");
+
+  const nearEnd =
+    scrollArea &&
+    scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 160;
+
+  const steps = chatState.liveStream.steps || [];
+  const thinking = chatState.liveStream.thinking || "";
+  const liveReply = chatState.liveStream.reply || "";
+  const runningStep = [...steps].reverse().find((s) => s.status === "running");
+
+  let statusHeadline = "正在思考并分析问题…";
+  if (activeRun?.cancel_requested) {
+    statusHeadline = "正在取消当前运行…";
+  } else if (activeRun?.status === "queued") {
+    statusHeadline = "已加入队列，等待处理…";
+  } else if (runningStep) {
+    statusHeadline = `正在${runningStep.label}${runningStep.query_summary ? `（${runningStep.query_summary}）` : ""}…`;
+  } else if (liveReply) {
+    statusHeadline = "正在流式生成回复…";
+  } else if (steps.length > 0) {
+    statusHeadline = "工具结果已返回，正在整理答复…";
+  }
+
+  const processOpenBlock =
+    steps.length > 0 || thinking
+      ? `<details class="chat-tool-process" open>
+           <summary>${steps.length > 0 ? `思考与工具调用摘要（已执行 ${steps.length} 步）` : "思考推理过程"}</summary>
+           <div class="chat-tool-details">
+             ${thinking ? `<div class="thinking-stream-quote">${esc(thinking)}</div>` : ""}
+             ${renderToolStepsListHtml(steps)}
+           </div>
+         </details>`
+      : "";
+
+  const liveReplyHtml = liveReply
+    ? `<div class="chat-message assistant streaming-live-message">
+         <div class="chat-message-body dsh-md-markdown">${
+           globalThis.LabMarkdown ? globalThis.LabMarkdown.render(liveReply) : esc(liveReply)
+         }</div>
+       </div>`
+    : "";
+
+  const runStatusAttr = activeRun?.status || "running";
+  const cancelBtnHtml = activeRun
+    ? `<button type="button" data-cancel-run="${esc(activeRun.run_id)}" ${activeRun.cancel_requested ? "disabled" : ""}>取消运行</button>`
+    : "";
+
   indicator.innerHTML = `
-    <div class="summary-strip">
-      <span><span class="boot-spinner" style="display:inline-block;width:14px;height:14px;border-width:2px;vertical-align:-2px;margin-right:6px"></span>助手正在处理中${recentTools ? `（已执行：${esc(recentTools)}）` : "…"}</span>
+    ${processOpenBlock}
+    ${liveReplyHtml}
+    <div class="run-status" data-status="${esc(runStatusAttr)}">
+      <span>${esc(statusHeadline)}</span>
+      ${cancelBtnHtml}
     </div>
   `;
+
+  if (scrollIfNearEnd && nearEnd && scrollArea) {
+    requestAnimationFrame(() => {
+      scrollArea.scrollTop = scrollArea.scrollHeight;
+    });
+  }
 }
 
 function syncActivePlanPanel() {
@@ -572,15 +952,9 @@ function syncActivePlanPanel() {
   $("#chatPlanBody").innerHTML = renderPlanPreviewHtml(pending.preview);
   if (banner) {
     banner.hidden = false;
-    banner.innerHTML = `
-      <div class="summary-strip" style="margin:0;border:1px solid var(--primary)">
-        <span>当前对话有一项待确认变更计划</span>
-        <button type="button" class="primary btn-xs" id="bannerOpenPlanBtn">展开核对并确认</button>
-      </div>
-    `;
-    $("#bannerOpenPlanBtn", banner).onclick = () => togglePlanAside(true);
   }
   togglePlanAside(true);
+  refreshIcons();
 }
 
 function togglePlanAside(open) {
@@ -589,7 +963,7 @@ function togglePlanAside(open) {
   if (!grid || !aside) return;
   const show = Boolean(open && chatState.activePlan);
   aside.hidden = !show;
-  grid.classList.toggle("has-plan", show);
+  grid.classList.toggle("review-open", show);
 }
 
 async function confirmActivePlan() {
@@ -656,44 +1030,44 @@ function addFiles(files) {
   }
   chatState.selectedFiles = merged;
   renderAttachmentStrip();
+  syncSendButtonState();
 }
 
 function renderAttachmentStrip() {
   const strip = $("#chatAttachmentStrip");
   if (!strip) return;
   if (!chatState.selectedFiles.length) {
-    strip.hidden = true;
     strip.innerHTML = "";
     return;
   }
-  strip.hidden = false;
   strip.innerHTML = chatState.selectedFiles
     .map(
       (f, idx) => `
-      <span class="attachment-chip">
-        <span>${esc(f.name)} (${Math.ceil(f.size / 1024)}KB)</span>
-        <button type="button" class="icon-only quiet" style="width:18px;height:18px;min-width:18px;min-height:18px" data-rm-file="${idx}">×</button>
-      </span>`
+      <figure>
+        <figcaption>${esc(f.name)} (${Math.ceil(f.size / 1024)}KB)</figcaption>
+        <button type="button" class="icon-only quiet" data-rm-file="${idx}" aria-label="移除附件">×</button>
+      </figure>`
     )
     .join("");
   strip.querySelectorAll("[data-rm-file]").forEach((btn) => {
     btn.onclick = () => {
       chatState.selectedFiles.splice(Number(btn.dataset.rmFile), 1);
       renderAttachmentStrip();
+      syncSendButtonState();
     };
   });
 }
 
 async function sendMessage() {
   if (chatState.sending) return;
-  const input = $("#chatInput");
+  const input = $("#chatText");
   const text = (input?.value || "").trim();
   if (!text && !chatState.selectedFiles.length) {
     toast("请输入内容或选择附件");
     return;
   }
   chatState.sending = true;
-  $("#chatSendBtn").disabled = true;
+  syncSendButtonState();
 
   try {
     if (!chatState.activeConversationId) {
@@ -713,8 +1087,9 @@ async function sendMessage() {
       attachmentIds.push(up.id);
     }
 
+    resetLiveStream(null, []);
     const msgId = newRequestId();
-    await apiRequest(`/api/chat/conversations/${encodeURIComponent(cid)}/messages`, {
+    const queued = await apiRequest(`/api/chat/conversations/${encodeURIComponent(cid)}/messages`, {
       method: "POST",
       json: {
         message_id: msgId,
@@ -724,8 +1099,12 @@ async function sendMessage() {
         plan_hash: chatState.activePlan?.plan_hash || null,
       },
     });
+    if (queued?.run_id) {
+      chatState.liveStream.runId = queued.run_id;
+    }
 
     input.value = "";
+    autoResizeTextarea(input);
     chatState.selectedFiles = [];
     renderAttachmentStrip();
     await Promise.all([refreshActiveConversation(), loadConversationList(false)]);
@@ -733,13 +1112,15 @@ async function sendMessage() {
     showGlobalError(err.message || "发送消息失败");
   } finally {
     chatState.sending = false;
-    $("#chatSendBtn").disabled = false;
+    syncSendButtonState();
   }
 }
 
 // In-memory 16kHz PCM WAV Voice Input
 function setVoiceUi(phase, statusText = "") {
   chatState.voicePhase = phase;
+  const box = $("#chatComposerBox");
+  if (box) box.classList.toggle("recording", phase === "recording");
   $("#chatVoiceBtn").hidden = phase !== "idle";
   $("#chatVoiceStopBtn").hidden = phase !== "recording";
   $("#chatVoiceCancelBtn").hidden = phase === "idle";
@@ -844,8 +1225,10 @@ async function stopAndTranscribeVoice() {
       body: wav,
       signal: chatState.voiceAbort.signal,
     });
-    const input = $("#chatInput");
+    const input = $("#chatText");
     input.value += (input.value ? "\n" : "") + (res.text || "");
+    autoResizeTextarea(input);
+    syncSendButtonState();
     input.focus();
     setVoiceUi("idle", "");
     toast("语音已转为文字，请核对后发送");

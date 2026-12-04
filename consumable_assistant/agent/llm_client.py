@@ -146,6 +146,8 @@ def run_responses_turn(
     tools: list[dict[str, Any]] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_text_delta: Callable[[str], None] | None = None,
+    on_reasoning_delta: Callable[[str], None] | None = None,
+    on_tool_call_delta: Callable[[str, str, str], None] | None = None,
     endpoint_url: str | None = None,
 ) -> TurnResult:
     if not settings.GENAI_API_KEY:
@@ -238,16 +240,28 @@ def run_responses_turn(
                             text_parts.append(delta)
                             if on_text_delta:
                                 on_text_delta(delta)
+                    elif ev_type in {
+                        "response.reasoning_summary_text.delta",
+                        "response.reasoning_text.delta",
+                        "response.reasoning.delta",
+                    }:
+                        r_delta = event.get("delta")
+                        if isinstance(r_delta, str) and r_delta and on_reasoning_delta:
+                            on_reasoning_delta(r_delta)
                     elif ev_type == "response.output_item.added":
                         item = event.get("item")
                         if isinstance(item, dict) and item.get("type") == "function_call":
                             key = str(item.get("id") or event.get("output_index") or "")
                             if key:
+                                call_id_val = str(item.get("call_id") or item.get("id") or key)
+                                name_val = str(item.get("name") or "")
                                 added_calls[key] = {
-                                    "call_id": str(item.get("call_id") or item.get("id") or key),
-                                    "name": str(item.get("name") or ""),
+                                    "call_id": call_id_val,
+                                    "name": name_val,
                                 }
                                 arg_buffers.setdefault(key, [])
+                                if name_val and on_tool_call_delta:
+                                    on_tool_call_delta(call_id_val, name_val, "")
                     elif ev_type == "response.function_call_arguments.delta":
                         key = str(event.get("item_id") or event.get("output_index") or "")
                         delta = event.get("delta")
@@ -258,6 +272,13 @@ def run_responses_turn(
                         arguments = event.get("arguments")
                         if key and isinstance(arguments, str):
                             arg_buffers[key] = [arguments]
+                            meta = added_calls.get(key, {})
+                            if meta.get("name") and on_tool_call_delta:
+                                on_tool_call_delta(
+                                    meta.get("call_id") or key,
+                                    meta["name"],
+                                    arguments,
+                                )
                     elif ev_type == "response.output_item.done":
                         item = event.get("item")
                         if isinstance(item, dict):

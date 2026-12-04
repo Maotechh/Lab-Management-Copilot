@@ -34,53 +34,57 @@ export function mountInventoryView() {
   if (!root) return;
 
   root.innerHTML = `
-    <div id="invMetricsRow" class="metrics-row"></div>
-
-    <div class="surface">
-      <div class="surface-header">
+    <div class="page-intro">
+      <div style="display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px">
         <div>
-          <h2>库存查询与日常出入库</h2>
-          <p class="muted small-text" style="margin:2px 0 0">支持耗材名称、别名、规格或柜位检索；点击行内按钮即可快速登记入库或消耗出库。</p>
+          <span class="eyebrow">库存与位置</span>
+          <h2>找到耗材，再处理需要的事情</h2>
+          <p>按名称、规格、房间或柜子查询。点击耗材可查看详情，或直接通过行内按钮登记入库与消耗出库。</p>
         </div>
         <div class="row-actions" id="invTopActions"></div>
       </div>
+    </div>
 
-      <form id="invFilterForm" class="filter-bar">
-        <input id="invQueryInput" class="search-grow" type="search" placeholder="输入耗材名称、规格（如 100mL 烧杯）或柜位编号…">
+    <div id="invMetricsRow" class="metrics"></div>
+
+    <div class="surface">
+      <form id="invFilterForm" class="toolbar">
+        <input id="invQueryInput" type="search" placeholder="名称、规格（如 100mL 烧杯）、实验室或位置">
         <select id="invRoomSelect" aria-label="实验室房间"><option value="">全部房间</option></select>
-        <select id="invCategorySelect" aria-label="所属科目"><option value="">全部科目</option></select>
+        <select id="invCategorySelect" aria-label="耗材类别"><option value="">全部科目</option></select>
         <label class="inline-check"><input type="checkbox" id="invLowStockCheck">只看预警</label>
-        <label class="inline-check"><input type="checkbox" id="invNoThresholdCheck">未设阈值</label>
-        <button type="submit" class="primary">
+        <label class="inline-check"><input type="checkbox" id="invNoThresholdCheck">未设预警阈值</label>
+        <button type="submit">
           <i data-lucide="search" class="icon-sm" aria-hidden="true"></i>
           <span>查询</span>
         </button>
         <button type="button" id="invResetBtn" class="quiet">重置</button>
       </form>
 
-      <details id="invTimeDetails" style="margin-bottom:12px">
-        <summary class="small-text muted" style="cursor:pointer">高级筛选：按实验排课时间段核算可用量 / 查看历史参考位置</summary>
-        <div class="form-grid" style="margin-top:10px">
-          <label class="field-block">
-            <span>实验开始时间（上海时间）</span>
+      <div id="invSummaryStrip" class="summary-strip muted">正在加载库存列表…</div>
+
+      <details id="invTimeDetails" class="advanced-filter">
+        <summary>按实验时间检查可用数量 / 查询历史参考位置</summary>
+        <div class="form-grid">
+          <label>
+            分配开始时间（上海时间）
             <input type="datetime-local" id="invStartAt">
           </label>
-          <label class="field-block">
-            <span>实验结束时间（上海时间）</span>
+          <label>
+            分配结束时间（上海时间）
             <input type="datetime-local" id="invEndAt">
           </label>
-          <div style="display:flex;align-items:flex-end;gap:8px">
-            <button type="button" id="invApplyTimeBtn" class="secondary">应用时段</button>
+          <div class="row-actions">
+            <button type="button" id="invApplyTimeBtn">应用时间范围</button>
             <button type="button" id="invLoadRefBtn" class="quiet">查询历史参考位置</button>
           </div>
         </div>
         <div id="invRefBox" style="margin-top:8px" hidden></div>
       </details>
 
-      <div id="invSummaryStrip" class="summary-strip">正在加载库存列表…</div>
       <div id="invTableContainer"></div>
-      <div style="margin-top:14px;text-align:center">
-        <button type="button" id="invLoadMoreBtn" class="secondary" hidden>加载更多耗材记录</button>
+      <div style="margin-top:16px;text-align:center">
+        <button type="button" id="invLoadMoreBtn" hidden>显示下一页</button>
       </div>
     </div>
   `;
@@ -196,10 +200,10 @@ export async function refreshInventoryView() {
 
 export function updateHeaderAlertBadge(lowCount) {
   const btn = $("#lowStockQuickBtn");
-  const txt = $("#lowStockQuickCount");
+  const txt = $("#headerLowStockCount");
   if (!btn || !txt) return;
   if (lowCount > 0 && can("inventory:read")) {
-    txt.textContent = `${lowCount} 项低库存预警`;
+    txt.textContent = String(lowCount);
     btn.hidden = false;
   } else {
     btn.hidden = true;
@@ -211,26 +215,17 @@ function renderMetrics(stats, roomsData) {
   if (!row) return;
   const lowCount = Number(stats.low_stock_count || 0);
   row.innerHTML = `
-    <div class="metric-card clickable" id="metricAllCard" title="点击显示全部耗材">
-      <div>
-        <span>在库耗材档案</span>
-        <strong>${esc(stats.item_count ?? 0)}</strong>
-      </div>
-      <span class="badge primary">点击看全部</span>
+    <div class="metric metric-action" id="metricAllCard" title="点击显示全部耗材">
+      <span>在库耗材档案</span>
+      <strong>${esc(stats.item_count ?? 0)}</strong>
     </div>
-    <div class="metric-card clickable" id="metricLowCard" title="点击筛选低库存预警耗材">
-      <div>
-        <span>低库存预警条目</span>
-        <strong style="color:${lowCount > 0 ? "var(--warn)" : "inherit"}">${esc(lowCount)}</strong>
-      </div>
-      <span class="badge ${lowCount > 0 ? "warn" : "ok"}">${lowCount > 0 ? "点击筛选" : "全部充足"}</span>
+    <div class="metric metric-action" id="metricLowCard" title="点击只看预警耗材">
+      <span>需要关注的低库存</span>
+      <strong style="color:${lowCount > 0 ? "var(--warn)" : "inherit"}">${esc(lowCount)}</strong>
     </div>
-    <div class="metric-card">
-      <div>
-        <span>覆盖房间 / 科目</span>
-        <strong>${esc((roomsData.rooms || []).length)} 间 / ${esc((roomsData.categories || []).length)} 类</strong>
-      </div>
-      <span class="badge">实时账本</span>
+    <div class="metric">
+      <span>覆盖房间 / 科目</span>
+      <strong>${esc((roomsData.rooms || []).length)} 间 / ${esc((roomsData.categories || []).length)} 类</strong>
     </div>
   `;
 
@@ -361,23 +356,23 @@ function renderInventoryTable() {
     if (row.review_reason) {
       if (can("stock:adjust")) {
         actions.push(
-          `<button type="button" class="btn-xs warn-outline" data-inv-action="count" data-item-id="${row.id}">实物清点</button>`
+          `<button type="button" class="btn-xs" data-inv-action="count" data-item-id="${row.id}">实物清点</button>`
         );
       }
     } else {
       if (can("stock:inbound")) {
         actions.push(
-          `<button type="button" class="btn-xs success-outline" data-inv-action="inbound" data-item-id="${row.id}">+ 入库</button>`
+          `<button type="button" class="btn-xs" data-inv-action="inbound" data-item-id="${row.id}">+ 入库</button>`
         );
       }
       if (can("stock:consume")) {
         actions.push(
-          `<button type="button" class="btn-xs primary-soft-btn" data-inv-action="consume" data-item-id="${row.id}">- 出库</button>`
+          `<button type="button" class="btn-xs" data-inv-action="consume" data-item-id="${row.id}">出库</button>`
         );
       }
       if (can("stock:borrow")) {
         actions.push(
-          `<button type="button" class="btn-xs secondary" data-inv-action="borrow" data-item-id="${row.id}">借出</button>`
+          `<button type="button" class="btn-xs" data-inv-action="borrow" data-item-id="${row.id}">借出</button>`
         );
       }
     }
@@ -389,8 +384,8 @@ function renderInventoryTable() {
       esc(row.category || "未分类"),
       `<strong>${esc(row.physical_room || row.lab || "—")}</strong> · ${esc(row.location_code || "—")}
        <div class="muted small-text">${esc(row.count_status || "")}${row.shared_location_quantity ? " · 多柜合计" : ""}</div>`,
-      `<div><button type="button" class="item-title-btn" data-inv-action="detail" data-item-id="${row.id}">${esc(row.item_name)}</button> ${specText}</div>${aliases}`,
-      `<div class="qty-primary">可用 ${fmtQty(row.available_quantity, row.unit)}</div>
+      `<div class="name-cell"><button type="button" class="item-link" style="min-height:24px" data-inv-action="detail" data-item-id="${row.id}">${esc(row.item_name)}</button> ${specText}${aliases}</div>`,
+      `<div><strong>可用 ${fmtQty(row.available_quantity, row.unit)}</strong></div>
        <div class="muted small-text">总拥有 ${fmtQty(row.owned_quantity, row.unit)}${secondaryStates.length ? " · " + secondaryStates.join(" / ") : ""}</div>`,
       `${statusBadge}${latestNote}`,
       `<div class="row-actions">${actions.join("")}</div>`,

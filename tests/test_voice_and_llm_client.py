@@ -239,6 +239,17 @@ def test_failed_run_preserves_tool_results_syncs_health_and_supports_retry(tmp_p
         assert "重新发送" in failed["reply"]
         assert len(failed["tool_results"]) == 1
         assert failed["tool_results"][0]["tool"] == "inventory_search"
+        assert failed["tool_trace"][0]["label"] == "查询耗材库存"
+        assert "烧杯" in failed["tool_trace"][0]["query_summary"]
+        step_events = [
+            json.loads(r["payload"])
+            for r in db.execute(
+                "SELECT payload FROM chat_events WHERE conversation_id=? AND kind='tool_step' ORDER BY id",
+                (conv_id,),
+            ).fetchall()
+        ]
+        assert any(ev["status"] == "running" and "烧杯" in ev["query_summary"] for ev in step_events)
+        assert any(ev["status"] == "done" and ev["name"] == "inventory_search" for ev in step_events)
         assert db.execute("SELECT error FROM chat_runs WHERE id=?", (run["id"],)).fetchone()[0] == "MODEL_DISCONNECTED"
 
         health = db.execute("SELECT status, detail FROM service_health WHERE name='ai'").fetchone()

@@ -34,7 +34,7 @@ python -m pip install -r requirements.txt
 python scripts/seed_data.py
 ```
 
-3. 初始化首个管理员账号（也可在空库首次启动后调用一次性 `/api/auth/setup`）：
+3. 通过命令行初始化首个超级管理员账号：
 ```bash
 python scripts/manage_users.py create-admin --username admin --display-name "系统管理员"
 ```

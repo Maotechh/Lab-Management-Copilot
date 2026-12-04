@@ -55,6 +55,7 @@ from .tasks import (
     confirm_task,
     event,
 )
+from .tool_summaries import summarize_tool_call
 from .tools import (
     TOOL_DEFINITIONS,
     TOOL_NAMES,
@@ -137,8 +138,10 @@ def execute_tool(
         if row["user_id"] is not None and (not run_user or not run_user.active):
             raise PermissionError("当前账号已停用或不存在")
         conn.execute("UPDATE chat_runs SET tool_calls=tool_calls+1 WHERE id=?", (run_id,))
+        summary_args: dict[str, Any] = arguments if isinstance(arguments, dict) else {}
         try:
             args = ToolArguments.model_validate(arguments).model_dump(exclude_none=True)
+            summary_args = args
             if run_user is not None:
                 check_tool_permissions(conn, name, args, run_user)
             attachments = [
@@ -308,6 +311,17 @@ def execute_tool(
                 run_id=run_id,
             )
         event(conn, row["conversation_id"], "tool", {"run_id": run_id, "name": name, "result": result})
+        step_summary = summarize_tool_call(name, summary_args, result)
+        event(
+            conn,
+            row["conversation_id"],
+            "tool_step",
+            {
+                "run_id": run_id,
+                "status": "error" if result.get("error") else "done",
+                **step_summary,
+            },
+        )
         conn.commit()
         return result
     except Exception:
@@ -399,17 +413,86 @@ def run_agent_loop(
     images: list[dict[str, str]],
     dispatch_fn: Callable[..., Any],
     history_fn: Callable[..., Any],
+    conversation_id: str | None = None,
 ) -> dict[str, Any]:
     should_cancel = _make_cancel_checker(conn, run_id)
     inputs: list[dict[str, Any]] = [_build_user_input(context_text, images)]
 
-    for _round in range(MAX_AGENT_ROUNDS):
+    for round_idx in range(MAX_AGENT_ROUNDS):
+        thinking_parts: list[str] = []
+        reply_parts: list[str] = []
+        last_stream_emit = 0.0
+
+        def _flush_stream(phase: str, force: bool = False) -> None:
+            nonlocal last_stream_emit
+            if not conversation_id or conn.in_transaction:
+                return
+            now = time.monotonic()
+            if not force and now - last_stream_emit < 0.18:
+                return
+            reply_so_far = "".join(reply_parts)
+            # Suppress raw JSON envelope previews from legacy structured fixtures
+            safe_reply = "" if reply_so_far.lstrip().startswith("{") else reply_so_far
+            thinking_so_far = "".join(thinking_parts)[-1500:]
+            event(
+                conn,
+                conversation_id,
+                "stream",
+                {
+                    "run_id": run_id,
+                    "round": round_idx + 1,
+                    "phase": phase,
+                    "thinking": thinking_so_far,
+                    "reply": safe_reply,
+                },
+            )
+            conn.commit()
+            last_stream_emit = now
+
+        def _on_reasoning_delta(delta: str) -> None:
+            thinking_parts.append(delta)
+            _flush_stream("thinking")
+
+        def _on_text_delta(delta: str) -> None:
+            reply_parts.append(delta)
+            _flush_stream("answering")
+
+        def _on_tool_call_delta(call_id: str, name: str, raw_args: str) -> None:
+            if not conversation_id or conn.in_transaction:
+                return
+            parsed: dict[str, Any] = {}
+            if raw_args:
+                try:
+                    cand = json.loads(raw_args)
+                    if isinstance(cand, dict):
+                        parsed = cand
+                except ValueError:
+                    pass
+            summary = summarize_tool_call(name, parsed, None)
+            event(
+                conn,
+                conversation_id,
+                "tool_step",
+                {
+                    "run_id": run_id,
+                    "call_id": call_id,
+                    "status": "running",
+                    **summary,
+                },
+            )
+            conn.commit()
+
         turn: TurnResult = run_responses_turn(
             instructions=system_prompt,
             inputs=inputs,
             tools=TOOL_DEFINITIONS,
             should_cancel=should_cancel,
+            on_text_delta=_on_text_delta,
+            on_reasoning_delta=_on_reasoning_delta,
+            on_tool_call_delta=_on_tool_call_delta,
         )
+        if reply_parts or thinking_parts:
+            _flush_stream("answering" if reply_parts else "thinking", force=True)
         if not turn.tool_calls:
             return {"status": "completed", "reply": turn.text}
 
@@ -439,6 +522,20 @@ def run_agent_loop(
                     "reply": "工具参数格式无效",
                 }
             else:
+                if conversation_id and not conn.in_transaction:
+                    start_summary = summarize_tool_call(name, parsed_args, None)
+                    event(
+                        conn,
+                        conversation_id,
+                        "tool_step",
+                        {
+                            "run_id": run_id,
+                            "call_id": call_id,
+                            "status": "running",
+                            **start_summary,
+                        },
+                    )
+                    conn.commit()
                 try:
                     tool_result = execute_tool(
                         conn,
@@ -585,6 +682,7 @@ def process_run(
                 images=images,
                 dispatch_fn=dispatch_fn,
                 history_fn=history_fn,
+                conversation_id=conversation_id,
             )
             lookup = _registration_lookup(request.text, history)
             refreshed = False
@@ -628,17 +726,27 @@ def process_run(
                         images=images,
                         dispatch_fn=dispatch_fn,
                         history_fn=history_fn,
+                        conversation_id=conversation_id,
                     )
             saved = conn.execute(
                 "SELECT * FROM chat_tasks WHERE message_id=? AND status='pending_confirmation' ORDER BY rowid DESC LIMIT 1",
                 (run["message_id"],),
             ).fetchone()
+            tool_rows = conn.execute(
+                "SELECT name,arguments_json,result_json FROM chat_tool_calls WHERE run_id=? ORDER BY id",
+                (run["id"],),
+            ).fetchall()
             tools = [
                 {"tool": item["name"], "result": json.loads(item["result_json"])}
-                for item in conn.execute(
-                    "SELECT name,result_json FROM chat_tool_calls WHERE run_id=? ORDER BY id",
-                    (run["id"],),
+                for item in tool_rows
+            ]
+            tool_trace = [
+                summarize_tool_call(
+                    item["name"],
+                    json.loads(item["arguments_json"] or "{}"),
+                    json.loads(item["result_json"] or "{}"),
                 )
+                for item in tool_rows
             ]
             if saved:
                 preview_data = json.loads(saved["preview_json"])
@@ -675,6 +783,8 @@ def process_run(
                         "reply": verified_reply(reply, tools),
                         "tool_results": tools,
                     }
+            if tool_trace:
+                response["tool_trace"] = tool_trace
         return finish(conn, run, response)
     except PlanChanged as exc:
         return finish(conn, run, exc.response)
@@ -698,12 +808,13 @@ def process_run(
                     "reply": "该运行已取消。已确认的业务记录保留，未确认的计划不执行。",
                 },
             )
+        fail_rows = conn.execute(
+            "SELECT name,arguments_json,result_json FROM chat_tool_calls WHERE run_id=? ORDER BY id",
+            (run["id"],),
+        ).fetchall()
         prior_tools = [
             {"tool": item["name"], "result": json.loads(item["result_json"])}
-            for item in conn.execute(
-                "SELECT name,result_json FROM chat_tool_calls WHERE run_id=? ORDER BY id",
-                (run["id"],),
-            )
+            for item in fail_rows
         ]
         failure_reply, health_detail = describe_run_failure(exc.code, prior_tools, exc.detail)
         response = {"status": "failed", "reply": failure_reply, "error_code": exc.code}
@@ -711,20 +822,37 @@ def process_run(
             response["error_detail"] = health_detail
         if prior_tools:
             response["tool_results"] = prior_tools
+            response["tool_trace"] = [
+                summarize_tool_call(
+                    item["name"],
+                    json.loads(item["arguments_json"] or "{}"),
+                    json.loads(item["result_json"] or "{}"),
+                )
+                for item in fail_rows
+            ]
         return finish(conn, run, response, health_detail=health_detail)
     except ValueError as exc:
         if conn.in_transaction:
             conn.rollback()
+        err_rows = conn.execute(
+            "SELECT name,arguments_json,result_json FROM chat_tool_calls WHERE run_id=? ORDER BY id",
+            (run["id"],),
+        ).fetchall()
         prior_tools = [
             {"tool": item["name"], "result": json.loads(item["result_json"])}
-            for item in conn.execute(
-                "SELECT name,result_json FROM chat_tool_calls WHERE run_id=? ORDER BY id",
-                (run["id"],),
-            )
+            for item in err_rows
         ]
         response = {"status": "failed", "reply": str(exc)}
         if prior_tools:
             response["tool_results"] = prior_tools
+            response["tool_trace"] = [
+                summarize_tool_call(
+                    item["name"],
+                    json.loads(item["arguments_json"] or "{}"),
+                    json.loads(item["result_json"] or "{}"),
+                )
+                for item in err_rows
+            ]
         return finish(conn, run, response)
 
 def process_message(

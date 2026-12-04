@@ -139,11 +139,6 @@ def row_to_auth_user(
     )
 
 
-def needs_initial_setup(conn: sqlite3.Connection) -> bool:
-    row = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone()
-    return row is None
-
-
 def load_user_by_id(
     conn: sqlite3.Connection, user_id: int, *, session_id: str | None = None
 ) -> AuthUser | None:

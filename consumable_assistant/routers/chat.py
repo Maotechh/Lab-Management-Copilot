@@ -148,6 +148,7 @@ async def chat_events(
 
     async def stream():
         nonlocal cursor
+        idle_ticks = 0
         while not await request.is_disconnected():
             with db_connect() as conn:
                 rows = conn.execute(
@@ -158,12 +159,17 @@ async def chat_events(
                     """,
                     (conversation_id, cursor),
                 ).fetchall()
-            for row in rows:
-                cursor = row["id"]
-                yield f"id: {cursor}\nevent: {row['kind']}\ndata: {row['payload']}\n\n"
-            if not rows:
-                yield ": keep-alive\n\n"
-            await asyncio.sleep(1)
+            if rows:
+                idle_ticks = 0
+                for row in rows:
+                    cursor = row["id"]
+                    yield f"id: {cursor}\nevent: {row['kind']}\ndata: {row['payload']}\n\n"
+            else:
+                idle_ticks += 1
+                if idle_ticks >= 60:
+                    idle_ticks = 0
+                    yield ": keep-alive\n\n"
+            await asyncio.sleep(0.2)
 
     return StreamingResponse(
         stream(),
