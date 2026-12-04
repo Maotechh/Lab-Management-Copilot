@@ -587,11 +587,19 @@ def test_deployment_probe_conversations_hidden_from_shared_lists(db, monkeypatch
     monkeypatch.setattr(server, "connect", lambda: nullcontext_db(db))
     user, _token = make_user(db, username="probe_viewer", is_admin=True)
     probe = chat.new_conversation(db, "ai-check-deadbeef", owner_user_id=user.id)["conversation_id"]
+    empty_draft = chat.new_conversation(db, "teacher-browser", owner_user_id=user.id)["conversation_id"]
     teacher = chat.new_conversation(db, "teacher-browser", owner_user_id=user.id)["conversation_id"]
+    for cid, text in ((probe, "健康检查探针"), (teacher, "查询烧杯库存")):
+        db.execute(
+            "INSERT INTO chat_messages(conversation_id,request_id,role,content) VALUES (?,?,'user',?)",
+            (cid, uuid.uuid4().hex, text),
+        )
+    db.commit()
     listed = server.list_chat_conversations(scope="all", user=user)
     ids = [row["id"] for row in listed["conversations"]]
     assert teacher in ids
     assert probe not in ids
+    assert empty_draft not in ids
 
 
 def test_notifications_has_no_periodic_health_check_and_429_does_not_retry(monkeypatch):

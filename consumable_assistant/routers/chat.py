@@ -43,6 +43,17 @@ def create_chat_conversation(
 ):
     device_id = request.headers.get("x-device-id", "").strip() or "web"
     with db_connect() as conn:
+        # Clean up any abandoned empty conversations (0 messages, 0 attachments, 0 tasks) for this user
+        conn.execute(
+            """
+            DELETE FROM chat_conversations
+            WHERE owner_user_id=?
+              AND NOT EXISTS (SELECT 1 FROM chat_messages m WHERE m.conversation_id=chat_conversations.id)
+              AND NOT EXISTS (SELECT 1 FROM chat_attachments a WHERE a.conversation_id=chat_conversations.id)
+              AND NOT EXISTS (SELECT 1 FROM chat_tasks t WHERE t.conversation_id=chat_conversations.id)
+            """,
+            (user.id,),
+        )
         return chat_session.new_conversation(
             conn, device_id, owner_user_id=user.id
         )
@@ -70,6 +81,7 @@ def list_chat_conversations(
                 LEFT JOIN users u ON u.id = c.owner_user_id
                 WHERE c.device_id NOT LIKE 'ai-check-%'
                   AND c.device_id NOT LIKE 'form-preview-%'
+                  AND EXISTS (SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id)
                   AND (? IS NULL OR c.rowid<?)
                 ORDER BY c.rowid DESC LIMIT ?
                 """,
@@ -84,6 +96,7 @@ def list_chat_conversations(
                 WHERE c.owner_user_id=?
                   AND c.device_id NOT LIKE 'ai-check-%'
                   AND c.device_id NOT LIKE 'form-preview-%'
+                  AND EXISTS (SELECT 1 FROM chat_messages m WHERE m.conversation_id=c.id)
                   AND (? IS NULL OR c.rowid<?)
                 ORDER BY c.rowid DESC LIMIT ?
                 """,

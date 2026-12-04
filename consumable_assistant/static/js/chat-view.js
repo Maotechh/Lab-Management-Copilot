@@ -23,6 +23,7 @@ const chatState = {
   conversations: [],
   nextCursor: null,
   activeConversationId: null,
+  isDraftNew: true,
   messages: [],
   olderCursor: null,
   tasks: [],
@@ -346,7 +347,7 @@ export async function refreshChatView() {
 
   await loadConversationList(false);
   if (!chatState.activeConversationId) {
-    if (chatState.conversations.length > 0) {
+    if (!chatState.isDraftNew && chatState.conversations.length > 0) {
       await selectConversationFromSidebar(chatState.conversations[0].id);
     } else {
       await createNewConversation();
@@ -416,14 +417,25 @@ function renderSidebarThreadList() {
 export async function createNewConversation() {
   mountChatView();
   updateHeroGreeting();
-  try {
-    const res = await apiRequest("/api/chat/conversations", { method: "POST" });
-    await loadConversationList(false);
-    await selectConversationFromSidebar(res.conversation_id);
-    $("#chatText")?.focus();
-  } catch (err) {
-    showGlobalError(err.message || "新建对话失败");
-  }
+  teardownChatStream();
+  chatState.isDraftNew = true;
+  chatState.activeConversationId = null;
+  chatState.messages = [];
+  chatState.olderCursor = null;
+  chatState.tasks = [];
+  chatState.runs = [];
+  chatState.activities = [];
+  chatState.toolSteps = [];
+  chatState.activePlan = null;
+  resetLiveStream(null, []);
+  const olderBtn = $("#chatLoadOlderBtn");
+  if (olderBtn) olderBtn.hidden = true;
+  renderSidebarThreadList();
+  updateConversationPhase();
+  renderTranscript(false);
+  renderRunStatus(false);
+  syncActivePlanPanel();
+  $("#chatText")?.focus();
 }
 
 export async function selectConversationFromSidebar(conversationId) {
@@ -431,6 +443,7 @@ export async function selectConversationFromSidebar(conversationId) {
   mountChatView();
   updateHeroGreeting();
   teardownChatStream();
+  chatState.isDraftNew = false;
   chatState.activeConversationId = conversationId;
   chatState.olderCursor = null;
   resetLiveStream(null, []);
@@ -1069,10 +1082,13 @@ async function sendMessage() {
   chatState.sending = true;
   syncSendButtonState();
 
+  let createdInThisSend = false;
   try {
     if (!chatState.activeConversationId) {
       const created = await apiRequest("/api/chat/conversations", { method: "POST" });
       chatState.activeConversationId = created.conversation_id;
+      chatState.isDraftNew = false;
+      createdInThisSend = true;
       connectConversationEvents(created.conversation_id);
     }
     const cid = chatState.activeConversationId;
@@ -1099,6 +1115,7 @@ async function sendMessage() {
         plan_hash: chatState.activePlan?.plan_hash || null,
       },
     });
+    createdInThisSend = false;
     if (queued?.run_id) {
       chatState.liveStream.runId = queued.run_id;
     }
@@ -1109,6 +1126,11 @@ async function sendMessage() {
     renderAttachmentStrip();
     await Promise.all([refreshActiveConversation(), loadConversationList(false)]);
   } catch (err) {
+    if (createdInThisSend) {
+      teardownChatStream();
+      chatState.activeConversationId = null;
+      chatState.isDraftNew = true;
+    }
     showGlobalError(err.message || "发送消息失败");
   } finally {
     chatState.sending = false;
